@@ -9,6 +9,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { featureById, toolById } from '@/config/tools'
 import { callApi } from '@/utils/pyapi'
 import { hydrateBackendTasks, queuePaused, removeTasksByIds, tasks } from '@/utils/taskCenter'
+import { extractFailedTaskFiles, recoverFailedTaskToDraft } from '@/utils/workspace'
 
 const emit = defineEmits(['open'])
 const query = ref('')
@@ -276,10 +277,40 @@ const downloadText = (content, type, extension) => {
   link.click()
   URL.revokeObjectURL(link.href)
 }
-const csvCell = (value) => `"${String(value ?? '').replaceAll('"', '""')}"`
+const editFailedItems = (task) => {
+  const res = recoverFailedTaskToDraft(task)
+  if (res.ok) {
+    ElMessage.success(`已带入 ${res.count} 个失败文件与原参数，修改参数后即可重新运行`)
+  } else {
+    openTask(task)
+  }
+}
+const csvCell = (value) => {
+  const raw = String(value ?? '')
+  const safe = /^[=+\-@]/.test(raw) ? `'${raw}` : raw
+  return `"${safe.replaceAll('"', '""')}"`
+}
 const exportTasks = (format) => {
   const exported = selectedIds.value.length ? selectedTasks.value : filteredTasks.value
   if (!exported.length) return ElMessage.warning('没有可导出的任务')
+  if (format === 'csv-items') {
+    const headers = ['任务ID', '任务名称', '方法', '任务状态', '输入项', '逐项状态', '失败原因或说明', '确认输出路径', '开始时间']
+    const rows = []
+    for (const task of exported) {
+      const startIso = task.startedAt ? new Date(task.startedAt).toISOString() : ''
+      const items = task.itemResults?.length ? task.itemResults : task.result?.itemResults || []
+      if (items.length) {
+        for (const item of items) {
+          rows.push([task.id, task.label, task.method, task.status, item.input || '', item.status || '', item.message || '', (item.outputs || []).map((o) => o.path || o).join(' | '), startIso])
+        }
+      } else {
+        rows.push([task.id, task.label, task.method, task.status, (task.inputOrigins || []).map((o) => o.inputPath).join(' | '), task.status, task.message || '', (task.outputs || []).map((o) => o.path).join(' | '), startIso])
+      }
+    }
+    downloadText(`\ufeff${[headers, ...rows].map((row) => row.map(csvCell).join(',')).join('\n')}`, 'text/csv;charset=utf-8', 'items.csv')
+    ElMessage.success(`已导出 ${rows.length} 条逐文件核对明细`)
+    return
+  }
   if (format === 'csv') {
     const headers = ['任务ID', '名称', '方法', '状态', '开始时间', '耗时秒', '消息', '输出路径', '重试来源任务ID', '接力来源任务ID', '接力来源文件']
     const rows = exported.map((task) => [task.id, task.label, task.method, task.status, task.startedAt ? new Date(task.startedAt).toISOString() : '', task.startedAt && task.endedAt ? Math.max(0, (task.endedAt - task.startedAt) / 1000).toFixed(2) : '', task.message, (task.outputs || []).map((item) => item.path).join(' | '), task.retryOf || '', (task.inputOrigins || []).map((item) => item.sourceTaskId).join(' | '), (task.inputOrigins || []).map((item) => item.inputPath).join(' | ')])
@@ -315,6 +346,7 @@ const exportTasks = (format) => {
             <el-dropdown-menu>
               <el-dropdown-item command="json">JSON 完整记录</el-dropdown-item>
               <el-dropdown-item command="csv">CSV 表格摘要</el-dropdown-item>
+              <el-dropdown-item command="csv-items">CSV 逐文件核对明细</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>
@@ -446,6 +478,7 @@ const exportTasks = (format) => {
           <el-button v-else-if="['partial', 'failed', 'interrupted', 'canceled'].includes(task.status) && task.retryable !== false" text type="primary" @click="retryTask(task)"
             ><el-icon><RefreshRight /></el-icon>重试</el-button
           >
+          <el-button v-if="['partial', 'failed'].includes(task.status) && extractFailedTaskFiles(task).length" text type="warning" @click="editFailedItems(task)">带失败项修正</el-button>
           <el-button text @click="openTask(task)"
             ><el-icon><RefreshRight /></el-icon>打开工具</el-button
           >

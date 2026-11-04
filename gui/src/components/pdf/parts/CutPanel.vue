@@ -1,8 +1,11 @@
 <template>
   <section class="panel">
-    <header>
-      <h4>按页码摘取页面</h4>
-      <p>按页码区间或列表摘取页面，生成一份新 PDF</p>
+    <header class="panel-header-flex">
+      <div>
+        <h4>按页码摘取页面</h4>
+        <p>按页码区间或列表摘取页面，生成一份新 PDF</p>
+      </div>
+      <el-button link type="primary" @click="emit('switch-tab', 'split')">按固定页数拆分 →</el-button>
     </header>
     <el-form :model="form" label-width="110px" class="cut-form">
       <el-form-item label="源 PDF">
@@ -65,6 +68,7 @@ import { useDraft } from '../../../utils/workspace'
 import { inject } from 'vue'
 import { ElMessage } from 'element-plus'
 
+const emit = defineEmits(['switch-tab'])
 const { callApi, openPath, pickPdf, pickDir } = inject('pdfApi')
 const shared = inject('pdfShared')
 
@@ -135,6 +139,12 @@ const runCut = async () => {
 </script>
 
 <style scoped>
+.panel-header-flex {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
 .range-sep {
   color: var(--ppx-text-muted);
 }

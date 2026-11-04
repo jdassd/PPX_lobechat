@@ -1,7 +1,9 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
 import { callApi } from '@/utils/pyapi'
 import { TASK_METHODS } from '@/utils/taskCenter'
+import { safeConfiguration } from '@/utils/workspace'
 import ResultActions from './ResultActions.vue'
 
 const props = defineProps({ task: { type: Object, required: true } })
@@ -66,6 +68,63 @@ const back = () => {
   pendingId.value = ''
   trail.value.pop()
 }
+
+const savingWorkflow = ref(false)
+const saveChainAsWorkflow = async () => {
+  const firstOrigin = origins.value[0]
+  if (!firstOrigin) return
+  savingWorkflow.value = true
+  try {
+    let parentArgs = {}
+    if (firstOrigin.sourceTaskId && firstOrigin.sourceAvailable !== false) {
+      const parentRes = await callApi('task_get', { id: firstOrigin.sourceTaskId })
+      if (parentRes.ok && parentRes.data?.task?.args?.[0]) {
+        parentArgs = safeConfiguration(parentRes.data.task.args[0])
+      }
+    }
+    const childArgs = safeConfiguration(current.value.args?.[0] || {})
+    const step1Label = methodLabel(firstOrigin.sourceMethod)
+    const step2Label = methodLabel(current.value.method)
+    const rawChildArgs = current.value.args?.[0] || {}
+    const usesSingleFile = 'filePath' in rawChildArgs || 'file' in rawChildArgs
+    const childBindingArgs = {
+      ...childArgs,
+      ...(usesSingleFile ? { filePath: '{{steps.step1.outputPaths.0}}' } : { files: '{{steps.step1.outputPaths}}' })
+    }
+    const workflowPayload = {
+      name: `${step1Label} → ${step2Label}`,
+      description: `由任务接力链路自动生成（源任务 ${firstOrigin.sourceTaskId} → ${current.value.id}）`,
+      steps: [
+        {
+          id: 'step1',
+          name: step1Label,
+          method: firstOrigin.sourceMethod,
+          args: { ...parentArgs, files: '{{input.files}}' },
+          onError: 'stop',
+          onPartial: 'stop'
+        },
+        {
+          id: 'step2',
+          name: step2Label,
+          method: current.value.method,
+          args: childBindingArgs,
+          onError: 'stop',
+          onPartial: 'stop'
+        }
+      ]
+    }
+    const res = await callApi('workflow_save', workflowPayload)
+    if (res.ok) {
+      ElMessage.success(`已保存工作流：${workflowPayload.name}`)
+    } else {
+      ElMessage.error(res.message || '保存工作流失败')
+    }
+  } catch (err) {
+    ElMessage.error(err?.message || '保存工作流失败')
+  } finally {
+    savingWorkflow.value = false
+  }
+}
 </script>
 
 <template>
@@ -105,7 +164,10 @@ const back = () => {
       <p>{{ current.message }}</p>
       <ResultActions :assets="current.outputs || []" :source-task-id="current.id" @sent="opened = false" />
     </section>
-    <template #footer><el-button @click="opened = false">关闭</el-button></template>
+    <template #footer>
+      <el-button v-if="origins.length" type="primary" plain :loading="savingWorkflow" @click="saveChainAsWorkflow">保存此链路为工作流</el-button>
+      <el-button @click="opened = false">关闭</el-button>
+    </template>
   </el-dialog>
 </template>
 

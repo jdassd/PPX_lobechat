@@ -354,6 +354,14 @@ class ImageTool:
             target_kb = opts.get('targetSizeKB')
             if target_kb:
                 target_kb = max(16, int(target_kb))
+            try:
+                max_w = max(0, int(opts.get('maxWidth') or 0))
+            except (TypeError, ValueError):
+                max_w = 0
+            try:
+                max_h = max(0, int(opts.get('maxHeight') or 0))
+            except (TypeError, ValueError):
+                max_h = 0
 
             results = []
             reserved_destinations = set()
@@ -361,6 +369,10 @@ class ImageTool:
                 with Image.open(file_path) as image:
                     image = ImageOps.exif_transpose(image)
                     checkpoint()
+                    orig_w, orig_h = image.size
+                    if (max_w > 0 and orig_w > max_w) or (max_h > 0 and orig_h > max_h):
+                        image = image.copy()
+                        image.thumbnail((max_w if max_w > 0 else 999999, max_h if max_h > 0 else 999999), Image.LANCZOS)
                     transparent = 'A' in image.getbands() or 'transparency' in image.info
                     buffer = io.BytesIO()
                     if mode == 'size' and target_kb:
@@ -396,6 +408,7 @@ class ImageTool:
                         'output': str(dest),
                         'originalSize': format_bytes(file_path.stat().st_size),
                         'compressedSize': format_bytes(dest.stat().st_size),
+                        'dimensions': f'{orig_w}×{orig_h}' if (orig_w, orig_h) == image.size else f'{orig_w}×{orig_h} → {image.width}×{image.height}',
                         'targetMet': not target_kb or dest.stat().st_size <= target_kb * 1024,
                         'alphaPreserved': transparent and dest_suffix in {'.png', '.webp'},
                     })

@@ -79,6 +79,10 @@ const openFile = (path) => {
   if (path && hasPyApi()) callApiRaw('system_pyOpenFile', path)
 }
 
+const openPdfMergeWorkbench = () => {
+  window.dispatchEvent(new CustomEvent('ppx-navigate', { detail: { tool: 'pdf', feature: 'merge' } }))
+}
+
 const run = async () => {
   if (!canRun.value) {
     ElMessage.warning(!props.engine.available ? '请先连接转换引擎' : `请至少添加 ${minimum.value} 个文件`)
@@ -119,7 +123,10 @@ const run = async () => {
         <h2>{{ title }}</h2>
         <p>{{ description }}</p>
       </div>
-      <el-tag :type="engine.available ? 'success' : 'warning'" effect="plain">{{ engine.available ? '本地处理' : '引擎未连接' }}</el-tag>
+      <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+        <el-button v-if="isMerge" size="small" plain @click="openPdfMergeWorkbench">带密码 / 指定页码合并 →</el-button>
+        <el-tag :type="engine.available ? 'success' : 'warning'" effect="plain">{{ engine.available ? '本地处理' : '引擎未连接' }}</el-tag>
+      </div>
     </header>
 
     <el-alert v-if="!engine.loading && !engine.available" class="engine-alert" type="warning" :closable="false" show-icon>

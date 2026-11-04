@@ -1,8 +1,11 @@
 <template>
   <section class="panel">
-    <header>
-      <h4>切割 Word 文档（保留指定页码）</h4>
-      <p>按真实页码剔除其余内容，只保留指定范围，输出单个文件（100% 保留原格式，需本机安装 LibreOffice）</p>
+    <header class="panel-header-flex">
+      <div>
+        <h4>切割 Word 文档（保留指定页码）</h4>
+        <p>按真实页码剔除其余内容，只保留指定范围，输出单个文件（100% 保留原格式，需本机安装 LibreOffice）</p>
+      </div>
+      <el-button link type="primary" @click="emit('switch-tab', 'split')">按章节/页数拆分为多文件 →</el-button>
     </header>
     <el-form :model="form" label-width="120px">
       <el-form-item label="源 Word">
@@ -60,6 +63,7 @@ import { useDraft } from '../../../utils/workspace'
 import { inject, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 
+const emit = defineEmits(['switch-tab'])
 const { callApi, openPath, pickDocx, pickDir } = inject('wordApi')
 const shared = inject('wordShared')
 
@@ -119,6 +123,12 @@ const runCut = async () => {
 </script>
 
 <style scoped>
+.panel-header-flex {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
 .hint {
   margin-left: 10px;
   font-size: 12px;

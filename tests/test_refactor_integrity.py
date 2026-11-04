@@ -403,6 +403,92 @@ class RefactorIntegrityTests(unittest.TestCase):
         self.assertEqual(retry['args'][0]['_retryPageNumbers'], [2])
         self.assertEqual(len(list(output_dir.glob('*.png'))), 2)
 
+    def test_excel_compare_reports_differences_and_writes_report(self):
+        base_path = self.root / 'base.xlsx'
+        compare_path = self.root / 'compare.xlsx'
+        output_dir = self.root / 'compare-out'
+
+        wb1 = Workbook()
+        ws1 = wb1.active
+        ws1.title = '数据'
+        ws1.append(['编号', '姓名', '金额'])
+        ws1.append(['A01', '张三', 100])
+        ws1.append(['A02', '李四', 200])
+        ws1.append(['A03', '王五', 300])
+        wb1.save(base_path)
+        wb1.close()
+
+        wb2 = Workbook()
+        ws2 = wb2.active
+        ws2.title = '数据'
+        ws2.append(['编号', '姓名', '金额'])
+        ws2.append(['A01', '张三', 100])
+        ws2.append(['A02', '李四', 250])
+        ws2.append(['A04', '赵六', 400])
+        wb2.save(compare_path)
+        wb2.close()
+
+        res = self.api.excel_compare({
+            'filePath': str(base_path),
+            'compareFilePath': str(compare_path),
+            'keyColumns': ['编号'],
+            'outputDir': str(output_dir)
+        })
+        self.assertEqual(res['code'], 0, res)
+        summary = res['summary']
+        self.assertEqual(summary['unchangedRows'], 1)
+        self.assertEqual(summary['modifiedRows'], 1)
+        self.assertEqual(summary['missingRows'], 1)
+        self.assertEqual(summary['addedRows'], 1)
+        self.assertTrue(Path(res['output']).exists())
+
+    def test_word_batch_replace_updates_paragraphs_and_tables(self):
+        from docx import Document
+
+        doc_path = self.root / 'contract.docx'
+        output_dir = self.root / 'word-replace-out'
+        doc = Document()
+        doc.add_paragraph('甲方：旧公司名称，签订年份：2025')
+        table = doc.add_table(rows=1, cols=2)
+        table.cell(0, 0).text = '收款方'
+        table.cell(0, 1).text = '旧公司名称'
+        doc.save(doc_path)
+
+        res = self.api.word_batch_replace({
+            'files': [str(doc_path)],
+            'rules': [
+                {'search': '旧公司名称', 'replace': '新科技有限公司'},
+                {'search': '2025', 'replace': '2026'}
+            ],
+            'outputDir': str(output_dir)
+        })
+        self.assertEqual(res['code'], 0, res)
+        self.assertEqual(res['totalReplaced'], 3)
+        self.assertEqual(len(res['files']), 1)
+        out_doc = Document(res['files'][0])
+        self.assertIn('新科技有限公司', out_doc.paragraphs[0].text)
+        self.assertIn('2026', out_doc.paragraphs[0].text)
+        self.assertEqual(out_doc.tables[0].cell(0, 1).text, '新科技有限公司')
+
+    def test_image_batch_compress_respects_max_dimensions(self):
+        from PIL import Image as PilImage
+
+        source = self.root / 'wide.png'
+        output_dir = self.root / 'img-resize-out'
+        PilImage.new('RGB', (400, 200), (30, 90, 150)).save(source)
+
+        res = self.api.image_batch_compress({
+            'files': [str(source)],
+            'quality': 80,
+            'maxWidth': 200,
+            'maxHeight': 200,
+            'outputDir': str(output_dir)
+        })
+        self.assertEqual(res['code'], 0, res)
+        self.assertEqual(res['items'][0]['dimensions'], '400×200 → 200×100')
+        with PilImage.open(res['items'][0]['output']) as out_img:
+            self.assertEqual(out_img.size, (200, 100))
+
 
 if __name__ == '__main__':
     unittest.main()

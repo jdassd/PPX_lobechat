@@ -599,3 +599,143 @@ class WordTool():
             }
         except Exception as exc:
             return {'code': -1, 'msg': f'合并失败：{exc}'}
+
+    def _replace_in_paragraph(self, paragraph, rules_compiled: List[Tuple[re.Pattern, str]]) -> int:
+        replaced_count = 0
+        runs = paragraph.runs
+        if not runs:
+            return 0
+        for pattern, replacement in rules_compiled:
+            for run in runs:
+                text = run.text or ''
+                if text and pattern.search(text):
+                    new_text, count = pattern.subn(lambda _: replacement, text)
+                    if count:
+                        run.text = new_text
+                        replaced_count += count
+            full_text = ''.join(run.text or '' for run in runs)
+            if full_text and pattern.search(full_text):
+                new_full, count = pattern.subn(lambda _: replacement, full_text)
+                if count:
+                    runs[0].text = new_full
+                    for extra_run in runs[1:]:
+                        extra_run.text = ''
+                    replaced_count += count
+        return replaced_count
+
+    def _iter_table_paragraphs(self, tables, seen_cells=None):
+        if seen_cells is None:
+            seen_cells = set()
+        for table in tables:
+            for row in table.rows:
+                for cell in row.cells:
+                    if cell._tc in seen_cells:
+                        continue
+                    seen_cells.add(cell._tc)
+                    yield from cell.paragraphs
+                    if cell.tables:
+                        yield from self._iter_table_paragraphs(cell.tables, seen_cells)
+
+    def word_batch_replace(self, options: Dict = None):
+        '''多份 Word(.docx) 批量查找与替换（保留段落与字符样式，生成新副本）'''
+        try:
+            opts = options if isinstance(options, dict) else {}
+            raw_files = opts.get('files') or []
+            if not isinstance(raw_files, Iterable) or isinstance(raw_files, (str, bytes)):
+                raise ValueError('参数格式错误：files 必须为列表')
+            paths: List[Path] = []
+            for item in raw_files:
+                path = item.get('path', '') if isinstance(item, dict) else str(item)
+                if path:
+                    paths.append(self._ensure_word_file(path))
+            if not paths:
+                raise ValueError('请至少选择 1 个 Word(.docx) 文件')
+
+            raw_rules = opts.get('rules') or []
+            if not raw_rules and opts.get('searchText'):
+                raw_rules = [{'search': str(opts.get('searchText')), 'replace': str(opts.get('replaceText') or '')}]
+            if not isinstance(raw_rules, list):
+                raise ValueError('替换规则格式错误')
+
+            match_case = bool(opts.get('matchCase', True))
+            include_tables = bool(opts.get('includeTables', True))
+            include_headers = bool(opts.get('includeHeadersFooters', True))
+            flags = 0 if match_case else re.IGNORECASE
+
+            compiled_rules: List[Tuple[re.Pattern, str]] = []
+            for rule in raw_rules:
+                if not isinstance(rule, dict):
+                    continue
+                search_text = str(rule.get('search') or '')
+                if not search_text:
+                    continue
+                replace_text = str(rule.get('replace') if rule.get('replace') is not None else '')
+                compiled_rules.append((re.compile(re.escape(search_text), flags), replace_text))
+            if not compiled_rules:
+                raise ValueError('请至少填写一条有效的查找内容')
+
+            out_dir = ensure_output_directory(paths[0], opts.get('outputDir', ''), 'replaced')
+            exported: List[str] = []
+            items_report: List[Dict] = []
+            total_replaced = 0
+            reserved = set()
+
+            for src in iter_progress(paths, '正在批量替换 Word 文本'):
+                checkpoint()
+                dest = out_dir / f'{src.stem}_replaced.docx'
+                dup_idx = 2
+                while dest.exists() or dest in reserved:
+                    dest = out_dir / f'{src.stem}_replaced_{dup_idx}.docx'
+                    dup_idx += 1
+                reserved.add(dest)
+
+                file_replaced = 0
+                with atomic_output(dest) as (temporary, final):
+                    shutil.copyfile(src, temporary)
+                    doc = Document(str(temporary))
+                    seen_paragraphs = set()
+
+                    for p in doc.paragraphs:
+                        seen_paragraphs.add(p._p)
+                        file_replaced += self._replace_in_paragraph(p, compiled_rules)
+
+                    if include_tables:
+                        for p in self._iter_table_paragraphs(doc.tables):
+                            if p._p not in seen_paragraphs:
+                                seen_paragraphs.add(p._p)
+                                file_replaced += self._replace_in_paragraph(p, compiled_rules)
+
+                    if include_headers:
+                        for section in doc.sections:
+                            for container in (section.header, section.footer, section.first_page_header, section.first_page_footer, section.even_page_header, section.even_page_footer):
+                                if container is None:
+                                    continue
+                                for p in container.paragraphs:
+                                    if p._p not in seen_paragraphs:
+                                        seen_paragraphs.add(p._p)
+                                        file_replaced += self._replace_in_paragraph(p, compiled_rules)
+                                if include_tables and container.tables:
+                                    for p in self._iter_table_paragraphs(container.tables):
+                                        if p._p not in seen_paragraphs:
+                                            seen_paragraphs.add(p._p)
+                                            file_replaced += self._replace_in_paragraph(p, compiled_rules)
+
+                    doc.save(str(temporary))
+                exported.append(str(final))
+                total_replaced += file_replaced
+                items_report.append({
+                    'source': str(src),
+                    'output': str(final),
+                    'replaced': file_replaced,
+                })
+
+            return {
+                'code': 0,
+                'msg': f'已处理 {len(exported)} 个文档，共替换 {total_replaced} 处',
+                'files': exported,
+                'items': items_report,
+                'totalReplaced': total_replaced,
+                'outputDir': str(out_dir),
+            }
+        except Exception as exc:
+            return {'code': -1, 'msg': f'批量替换失败：{exc}'}

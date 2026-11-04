@@ -58,10 +58,11 @@ onMounted(() => loadCapabilities())
           ><el-icon><Refresh /></el-icon>重新检测</el-button
         >
         <el-button @click="reset">恢复推荐配置</el-button>
+        <el-button type="primary" plain @click="emit('open', 'maintenance')">设置与维护 →</el-button>
       </div>
     </header>
 
-    <el-alert class="safety-note" type="success" :closable="false" show-icon title="已移除强力粉碎和任意启动命令" description="为安全起见，不再提供安装目录的永久删除；启动项页面改为只读诊断。" />
+    <el-alert class="safety-note" type="success" :closable="false" show-icon title="精简核心办公模块，下线冗余系统诊断" description="已下线低频的 Windows 系统进程/网络/注册表诊断面板，保留高频办公文档、批处理工作流与本地数据维护。" />
 
     <section class="capability-section">
       <div class="section-title">

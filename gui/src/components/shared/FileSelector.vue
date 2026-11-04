@@ -18,6 +18,7 @@ const managed = computed(() => Boolean(instance.vnode.props?.['onUpdate:files'])
 const page = ref(1)
 const selected = ref([])
 const dragPath = ref('')
+const dragOver = ref(false)
 const pathOf = (file) => (typeof file === 'string' ? file : file?.path || '')
 const nameOf = (file) => file?.filename || file?.name || pathOf(file).split(/[\\/]/).pop()
 const size = computed(() => Math.max(4, Math.min(50, props.maxDisplay)))
@@ -40,7 +41,32 @@ const move = (file, delta) => {
 const drop = (file) => {
   const from = props.files.findIndex((item) => pathOf(item) === dragPath.value)
   const to = props.files.findIndex((item) => pathOf(item) === pathOf(file))
+  dragPath.value = ''
   if (from >= 0) move(props.files[from], to - from)
+}
+const onDragOver = (event) => {
+  if (!dragPath.value && event.dataTransfer?.types?.includes('Files')) {
+    dragOver.value = true
+  }
+}
+const onDropExternal = (event) => {
+  dragOver.value = false
+  if (dragPath.value) {
+    dragPath.value = ''
+    return
+  }
+  if (!managed.value) return
+  const rawFiles = Array.from(event.dataTransfer?.files || [])
+  const dropped = rawFiles
+    .map((f) => {
+      const path = f.path || f.name || ''
+      const filename = f.name || path.split(/[\\/]/).pop() || ''
+      return path ? { path, filename, ext: filename.includes('.') ? '.' + filename.split('.').pop() : '', dir: '' } : null
+    })
+    .filter(Boolean)
+  if (dropped.length) {
+    emit('update:files', mergeFileQueue(props.files, dropped))
+  }
 }
 const remove = (file) => {
   if (managed.value)
@@ -58,7 +84,7 @@ const matchingIncoming = computed(() => Boolean(managed.value && props.incomingR
 </script>
 
 <template>
-  <div class="file-selector">
+  <div class="file-selector" :class="{ 'drag-over': dragOver }" @dragover.prevent="onDragOver" @dragleave="dragOver = false" @drop.prevent="onDropExternal">
     <div class="selector-head">
       <div>
         <strong>{{ label }}</strong>
@@ -108,6 +134,13 @@ const matchingIncoming = computed(() => Boolean(managed.value && props.incomingR
   border: 1px dashed var(--ppx-glass-border);
   border-radius: var(--ppx-radius-md);
   background: var(--ppx-bg-base);
+  transition:
+    border-color var(--ppx-transition-fast),
+    background var(--ppx-transition-fast);
+}
+.file-selector.drag-over {
+  border-color: var(--accent);
+  background: var(--ppx-bg-hover);
 }
 .selector-head,
 .queue-tools,

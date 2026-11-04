@@ -42,43 +42,43 @@ export const TOOLS = [
     defaultEnabled: true,
     points: ['扫描件 OCR', '合并、拆分与压缩', '页面编辑与安全副本'],
     features: [
-      feature('scan', 'PDF 转仿真扫描件', ['扫描效果']),
       feature('compress', '压缩 PDF', ['减小体积'], { featured: true }),
       feature('merge', '合并 PDF', ['组合 PDF'], { featured: true }),
+      feature('pages', 'PDF 页面工作台', ['缩略图', '重排', '旋转', '页码'], { featured: true }),
+      feature('ocr', '扫描 PDF OCR', ['可搜索 PDF', '扫描件文字识别'], { featured: true }),
       feature('split', '拆分 PDF', ['按页拆分']),
       feature('cut', '按页码切割 PDF', ['提取页面']),
       feature('text', '提取 PDF 文本', ['Markdown', 'HTML']),
-      feature('ocr', '扫描 PDF OCR', ['可搜索 PDF', '扫描件文字识别'], { featured: true }),
       feature('images', '提取 PDF 图片', ['内嵌图片']),
-      feature('pages', 'PDF 页面工作台', ['缩略图', '重排', '旋转', '页码'], { featured: true }),
       feature('security', 'PDF 安全副本', ['水印', '脱敏', '密码', '元数据']),
-      feature('caj', 'CAJ 转 PDF', ['CAJ', 'HN', '知网', '文献'])
+      feature('caj', 'CAJ 转 PDF', ['CAJ', 'HN', '知网', '文献']),
+      feature('scan', 'PDF 转仿真扫描件', ['扫描效果'])
     ]
   },
   {
     id: 'word',
     name: 'Word 工具',
-    desc: '拆分 · 切割 · 合并',
+    desc: '拆分 · 切割 · 合并 · 替换',
     icon: markRaw(Tickets),
     group: 'office',
     hue: '#2b579a',
     locked: true,
     defaultEnabled: true,
     capability: 'libreoffice',
-    points: ['按页码或标题拆分', '按范围切割', '多文档合并'],
-    features: [feature('split', '拆分 Word', ['页码', '段落', '标题'], { featured: true }), feature('cut', '切割 Word', ['页码范围']), feature('merge', '合并 Word', ['多文档'], { featured: true })]
+    points: ['按页码或标题拆分', '按范围切割与多文档合并', '多文档批量查找替换'],
+    features: [feature('split', '拆分 Word', ['页码', '段落', '标题'], { featured: true }), feature('cut', '切割 Word', ['页码范围']), feature('merge', '合并 Word', ['多文档'], { featured: true }), feature('replace', 'Word 批量替换', ['替换', '查找', '批量'])]
   },
   {
     id: 'excel',
     name: 'Excel 工具',
-    desc: '清洗 · 分组 · 合并',
+    desc: '清洗 · 核对 · 拆分 · 合并',
     icon: markRaw(Document),
     group: 'office',
     hue: '#1f9d55',
     locked: true,
     defaultEnabled: true,
-    points: ['数据结构预览', '批量清洗', '按列分组导出'],
-    features: [feature('structure', '预览 Excel 结构', ['字段', '工作表']), feature('profile', 'Excel 数据质检', ['列画像', '缺失值', '唯一值'], { featured: true }), feature('process', '清洗 Excel 数据', ['排序', '分组'], { featured: true }), feature('split', '按列拆分 Excel', ['分组导出', '拆表']), feature('merge', '合并 Excel 表格', ['多表合并'], { featured: true })]
+    points: ['数据结构预览与质检', '批量清洗与分组导出', '两表主键核对与多表合并'],
+    features: [feature('structure', '预览 Excel 结构', ['字段', '工作表']), feature('profile', 'Excel 数据质检', ['列画像', '缺失值', '唯一值'], { featured: true }), feature('process', '清洗 Excel 数据', ['排序', '分组'], { featured: true }), feature('compare', 'Excel 两表核对', ['对账', '差异', '比对', '核对']), feature('split', '按列拆分 Excel', ['分组导出', '拆表']), feature('merge', '合并 Excel 表格', ['多表合并'], { featured: true })]
   },
   {
     id: 'document',
@@ -147,7 +147,7 @@ export const TOOLS = [
     hue: '#7c5cff',
     defaultEnabled: true,
     points: ['JSON 格式化与查询', '文本和列表差异比较', 'JWT 本地结构与时效诊断'],
-    features: [feature('json', '格式化 JSON', ['校验', '查询']), feature('transform', '转换文本', ['大小写', '全半角']), feature('dedup', '文本去重与排序', ['排序']), feature('replace', '批量查找替换', ['正则', '替换']), feature('diff', '文本差异比较', ['Diff', '列表', '对比'], { featured: true }), feature('jwt', 'JWT 本地诊断', ['Token', 'Payload', '过期'], { featured: true })]
+    features: [feature('json', '格式化 JSON', ['校验', '查询'], { featured: true }), feature('transform', '转换文本', ['大小写', '全半角']), feature('dedup', '文本去重与排序', ['排序']), feature('replace', '批量查找替换', ['正则', '替换']), feature('diff', '文本差异比较', ['Diff', '列表', '对比'], { featured: true }), feature('jwt', 'JWT 本地诊断', ['Token', 'Payload', '过期'])]
   },
   {
     id: 'video',
@@ -185,19 +185,6 @@ export const TOOLS = [
     badge: '跨平台',
     points: ['核心环境与可选能力检查', '完整本地备份与安全恢复', '隐私安全的诊断报告'],
     features: [feature('health', '应用健康检查', ['诊断', '依赖', '环境'], { featured: true }), feature('backup', '备份与恢复', ['迁移', '数据', '设置'], { featured: true }), feature('diagnostics', '生成诊断报告', ['日志', '支持'])]
-  },
-  {
-    id: 'system',
-    name: '系统诊断（高级）',
-    desc: '启动项 · 进程查看',
-    icon: markRaw(Monitor),
-    group: 'advanced',
-    hue: '#3b7de0',
-    defaultEnabled: false,
-    platforms: ['windows'],
-    badge: '仅 Windows',
-    points: ['只读查看启动项', '查看进程资源', '结束进程需确认'],
-    features: [feature('startup', '查看开机启动项', ['启动项', '只读']), feature('process', '查看运行进程', ['PID', '内存'])]
   }
 ]
 

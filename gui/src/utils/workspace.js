@@ -93,6 +93,130 @@ export function useDraft(key, defaults) {
 
 export const getDraft = (key) => drafts.get(key)
 export const draftsForTool = (tool) => computed(() => draftKeys.value.filter((key) => key.startsWith(`${tool}/`)))
+
+const METHOD_DRAFT_KEYS = {
+  format_center_convert: 'conversion/parts/UniversalConvertPanel/form',
+  format_center_images_to_pdf: 'conversion/parts/PdfBatchPanel/form',
+  format_center_merge_pdfs: 'conversion/parts/PdfBatchPanel/form',
+  image_batch_compress: 'image/parts/CompressPanel/form',
+  image_crop: 'image/parts/CropPanel/form',
+  image_add_watermark: 'image/parts/WatermarkPanel/form',
+  image_rotate_flip: 'image/parts/RotateFlipPanel/form',
+  image_concat: 'image/parts/ConcatPanel/form',
+  image_batch_rename: 'image/parts/BatchRenamePanel/form',
+  pdf_convert_to_scan: 'pdf/parts/ScanPanel/form',
+  pdf_compress: 'pdf/parts/CompressPanel/form',
+  pdf_merge: 'pdf/parts/MergePanel/form',
+  pdf_split: 'pdf/parts/SplitPanel/form',
+  pdf_cut: 'pdf/parts/CutPanel/form',
+  pdf_multi_cut: 'pdf/parts/CutPanel/form',
+  pdf_extract_text: 'pdf/parts/ExtractTextPanel/form',
+  pdf_extract_images: 'pdf/parts/ExtractImagesPanel/form',
+  pdf_page_workbench: 'pdf/parts/PageWorkbenchPanel/form',
+  pdf_secure: 'pdf/parts/SecurityPanel/form',
+  pdf_caj_to_pdf: 'pdf/parts/CajPanel/form',
+  word_split: 'word/parts/SplitPanel/form',
+  word_cut: 'word/parts/CutPanel/form',
+  word_merge: 'word/parts/MergePanel/form',
+  word_batch_replace: 'word/parts/ReplacePanel/form',
+  excel_column_profile: 'excel/parts/ProfilePanel/form',
+  excel_quality_report: 'excel/parts/ProfilePanel/form',
+  excel_process: 'excel/ExcelTool/processForm',
+  excel_compare: 'excel/parts/ComparePanel/form',
+  excel_split_by_column: 'excel/parts/SplitPanel/form',
+  excel_merge_tables: 'excel/ExcelTool/mergeForm',
+  file_search: 'file/parts/SearchPanel/form',
+  file_auto_classify: 'file/parts/ClassifyPanel/form',
+  file_batch_copy: 'file/parts/CopyPanel/form',
+  file_batch_delete: 'file/parts/DeletePanel/form',
+  file_batch_rename: 'file/parts/RenamePanel/form',
+  file_deduplicate: 'file/parts/DedupPanel/form',
+  file_compress: 'file/parts/ArchivePanel/compressForm',
+  file_decompress: 'file/parts/ArchivePanel/decompressForm',
+  video_compress: 'video/parts/CompressPanel/form',
+  video_cut: 'video/parts/CutPanel/form',
+  video_extract_audio: 'video/parts/AudioPanel/form',
+  video_concat: 'video/parts/ConcatPanel/form',
+  video_format_convert: 'video/parts/ConvertPanel/form'
+}
+
+const isRecoverableFilePath = (value) => {
+  if (typeof value !== 'string') return false
+  const raw = value.trim()
+  if (!raw || raw.length > 4096 || /^https?:\/\//i.test(raw) || /^\d+$/.test(raw) || /^第\s*\d+\s*页/.test(raw)) return false
+  return /[\\/]/.test(raw) || /\.[a-z0-9]{1,8}$/i.test(raw)
+}
+
+export function extractFailedTaskFiles(task) {
+  if (!task || typeof task !== 'object') return []
+  const detailed = task.itemResults?.length ? task.itemResults : task.result?.itemResults || []
+  const fromItems = detailed.filter((item) => item && item.status === 'failed' && isRecoverableFilePath(item.input)).map((item) => item.input.trim())
+  const fromFailures = (task.result?.failures || [])
+    .map((f) => f?.input || f?.path || '')
+    .filter(isRecoverableFilePath)
+    .map((p) => p.trim())
+  const combined = [...new Set([...fromItems, ...fromFailures])]
+  if (combined.length) return combined
+  if (task.status === 'failed') {
+    const rawArgs = task.args?.[0] || {}
+    const candidates = [...(Array.isArray(rawArgs.files) ? rawArgs.files.map((item) => (typeof item === 'string' ? item : item?.path || '')) : []), ...(Array.isArray(rawArgs.items) ? rawArgs.items : []), rawArgs.filePath || '', typeof rawArgs.file === 'string' ? rawArgs.file : rawArgs.file?.path || '']
+    return [...new Set(candidates.filter(isRecoverableFilePath).map((p) => p.trim()))]
+  }
+  return []
+}
+
+export function toFileObjects(paths = []) {
+  return paths.map((rawPath) => {
+    const path = typeof rawPath === 'string' ? rawPath : rawPath?.path || ''
+    const filename = path.split(/[\\/]/).pop() || path
+    return {
+      path,
+      filename,
+      ext: filename.includes('.') ? '.' + filename.split('.').pop() : '',
+      dir: path.slice(0, Math.max(0, path.length - filename.length))
+    }
+  })
+}
+
+export function recoverFailedTaskToDraft(task) {
+  const paths = extractFailedTaskFiles(task)
+  if (!paths.length || !task?.tool || task.tool === 'advanced') return { ok: false, count: 0 }
+  const routeId = task.feature ? `${task.tool}/${task.feature}` : task.tool
+  const rawOptions = task.args?.[0] && typeof task.args[0] === 'object' ? task.args[0] : {}
+  const safeOpts = safeConfiguration(rawOptions)
+  const draftKey = METHOD_DRAFT_KEYS[task.method]
+
+  if (draftKey) {
+    try {
+      const existing = JSON.parse(localStorage.getItem(CONFIG_PREFIX + draftKey) || '{}')
+      localStorage.setItem(CONFIG_PREFIX + draftKey, JSON.stringify({ ...existing, ...safeOpts }))
+    } catch {
+      /* Ignore storage quota errors */
+    }
+    const activeDraft = drafts.get(draftKey)
+    if (activeDraft) {
+      applyConfiguration(activeDraft, safeOpts)
+      if ('files' in activeDraft && Array.isArray(activeDraft.files)) {
+        activeDraft.files = toFileObjects(paths)
+      } else if ('filePath' in activeDraft) {
+        activeDraft.filePath = paths[0]
+      } else if ('file' in activeDraft) {
+        activeDraft.file = toFileObjects(paths)[0] || null
+      }
+    }
+  }
+
+  incomingAssets.value = paths.map((path) => ({
+    path,
+    name: path.split(/[\\/]/).pop() || path,
+    kind: 'file',
+    exists: true
+  }))
+  incomingRoute.value = routeId
+  window.dispatchEvent(new CustomEvent('ppx-navigate', { detail: { tool: task.tool, feature: task.feature || '' } }))
+  return { ok: true, count: paths.length, routeId }
+}
+
 export function handoffAssets(assets, routeId, sourceTaskId = '') {
   const plan = planResultHandoff(assets, routeId)
   if (!plan.acceptedCount || plan.acceptedCount < (plan.route.capability?.minimumAssets || 1)) return false
@@ -107,7 +231,17 @@ export function handoffAssets(assets, routeId, sourceTaskId = '') {
 for (const key of ['ppx-favorite-tools', 'ppx-recents', 'ppx-favorites', 'ppx-recent', 'ppx-v2-favorites', 'ppx-v2-recent']) {
   try {
     const items = JSON.parse(localStorage.getItem(key) || 'null')
-    if (Array.isArray(items)) localStorage.setItem(key, JSON.stringify(items.filter((item) => !(typeof item === 'string' ? item : item?.tool || item?.id || '').startsWith('mindmap'))))
+    if (Array.isArray(items)) {
+      localStorage.setItem(
+        key,
+        JSON.stringify(
+          items.filter((item) => {
+            const id = typeof item === 'string' ? item : item?.tool || item?.id || ''
+            return !id.startsWith('mindmap') && !id.startsWith('system')
+          })
+        )
+      )
+    }
   } catch {
     /* Preserve malformed legacy records for recovery. */
   }

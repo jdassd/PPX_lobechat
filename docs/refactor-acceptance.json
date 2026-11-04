@@ -1,26 +1,19 @@
 {
   "schemaVersion": 1,
-  "version": "2.18.3",
+  "version": "2.19.0",
   "note": "发布决定与验收状态分开记录；未验证项目保持 pending，不因发版改为 passed。",
   "release": {
-    "tag": "v2.18.3",
+    "tag": "v2.19.0",
     "allowPendingAcceptance": true,
-    "reason": "承接冻结版默认浏览器缓存路径修复与重新检测入口，修正 Windows 冻结探针中文报告输出的控制台编码兼容。v2.18.2 Tag CI 的 Windows job 118556793544 在报告输出阶段因 cp1252 无法编码中文而失败；该探针此前已完成浏览器启动和工具条检查。随后 workflow run 39401420777 被取消，未创建 GitHub Release。保留 v2.18.2 标签，不移动或覆盖。2.18.3 GUI 构建已本地通过；完整冻结包冷缓存安装和启动已通过，CP1252 下冻结验证器正常退出；v2.18.3 三平台 Tag CI 与正式发布已完成，证据见 publication.json。继承的本地全回归证据仅用于未改变的产品 API/UI；不作为本版冻结包或发布验证。浏览器自动验证使用测试专用 headless 覆盖，不视为原生人工验收。原生安装升级恢复、其他 DPI/多屏、CEF、广泛 OCR、LibreOffice保持 pending。正式包须由已推送 v2.18.3 标签提交的三平台成功 CI 生成。"
+    "reason": "落实功能精简、高频办公增量与工作区交互升级（保留印章图片生成不变）：清理 8 个废弃/未引用面板并下线系统高级诊断；新增 Excel 两表核对（excel_compare）、Word 批量替换（word_batch_replace）、图片压缩最大宽高缩放、失败项带回原工具草稿修正、CSV 逐文件核对清单、来源链路一键存为工作流、OS 文件拖拽分发与工作区布局密度升级。本机 209 项 Python 单测、26 项 GUI 合约、静态检查、生产构建及完整 E2E 回归均已通过。原生安装升级恢复、其他 DPI/多屏、CEF、广泛 OCR、LibreOffice 保持 pending。正式包由已推送 v2.19.0 标签提交的三平台 CI 生成。"
   },
   "preReleaseLocalEvidence": {
-    "inheritedBaseline": "docs/releases/assets/v2.18.1/publication.json",
-    "browserDefaultCacheFix": "implemented: status detection, installation environment and launch executable share the default Playwright browser cache; GUI supports re-detection",
-    "previousCacheTestGap": "confirmed: prior cold-cache test explicitly set PLAYWRIGHT_BROWSERS_PATH and therefore did not prove default-environment behavior",
-    "targetedUnitTests": "passed: full Python suite 206 tests, including browser install/default-cache regressions",
-    "frontendChecks": "passed: 26 GUI contracts, lint exit 0 (141 warnings), 2.18.2 production build",
-    "finalFrozenDefaultCacheProbe": "passed: docs/releases/assets/v2.18.3/webauto-default-freeze.json; CP1252 verifier exit 0",
-    "fullLocalRegression": "passed: full workspace/visual E2E and full Windows frozen default-cache cold install/launch; see versionEvidence",
-    "finalTagCi": "passed: https://github.com/jdassd/PPX_lobechat/actions/runs/39403926423; three platforms and release job",
-    "publicationEvidence": "docs/releases/assets/v2.18.3/publication.json",
-    "frontendBuild": "passed: pnpm -C ./gui run build for package version 2.18.3; generated production bundle",
-    "versionEvidence": "docs/releases/assets/v2.18.3/verification.json",
-    "note": "v2.18.2 was not released. Its local regression results can be referenced only for unchanged product API/UI; they do not establish the v2.18.3 GUI build, frozen package, cold-cache flow, Tag CI or publication. Native install/upgrade/restore, other DPI/multi-monitor, CEF, broad OCR and LibreOffice acceptance remain pending.",
-    "finalFrozenPackage": "passed: docs/releases/assets/v2.18.3/desktop-default-cache-smoke.json; version 2.18.3; exit 0"
+    "inheritedBaseline": "docs/releases/assets/v2.18.3/publication.json",
+    "targetedUnitTests": "passed: full Python suite 209 tests, including excel_compare, word_batch_replace, and image_batch_compress max dimensions",
+    "frontendChecks": "passed: 26 GUI contracts, lint exit 0, 2.19.0 production build",
+    "fullLocalRegression": "passed: full workspace_flow.py and visual_sweep.py E2E verification",
+    "frontendBuild": "passed: pnpm -C ./gui run build for package version 2.19.0; generated production bundle",
+    "note": "Browser automated E2E uses headless Playwright verification and does not substitute for native manual acceptance. Native install/upgrade/restore, other DPI/multi-monitor, CEF, broad OCR and LibreOffice acceptance remain pending."
   },
   "phases": {
     "1": {

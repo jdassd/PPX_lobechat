@@ -5,7 +5,7 @@ import WorkspacePresets from './components/shared/WorkspacePresets.vue'
 import ResultActions from './components/shared/ResultActions.vue'
 import { currentIncomingAssets as incomingAssets, clearIncomingFiles, incomingRouteId, workspaceTool } from './utils/workspace'
 import { RESULT_ROUTES } from './utils/resultRouting.mjs'
-import { loadOperationCatalog, tasks } from './utils/taskCenter'
+import { loadOperationCatalog, runningTasks, tasks } from './utils/taskCenter'
 import { List, Moon, Search, SetUp, Sunny } from '@element-plus/icons-vue'
 
 import { toolById } from './config/tools'
@@ -27,7 +27,6 @@ const ImageTool = defineAsyncComponent(() => import('./components/image/ImageToo
 const MaintenanceTool = defineAsyncComponent(() => import('./components/maintenance/MaintenanceTool.vue'))
 const PdfTool = defineAsyncComponent(() => import('./components/pdf/PdfTool.vue'))
 const SealTool = defineAsyncComponent(() => import('./components/seal/SealTool.vue'))
-const SystemCenter = defineAsyncComponent(() => import('./components/system/SystemCenter.vue'))
 const TextTool = defineAsyncComponent(() => import('./components/text/TextTool.vue'))
 const VideoTool = defineAsyncComponent(() => import('./components/video/VideoTool.vue'))
 const WebAutoTool = defineAsyncComponent(() => import('./components/webauto/WebAutoTool.vue'))
@@ -50,8 +49,7 @@ const VIEWS = {
   webauto: WebAutoTool,
   maintenance: MaintenanceTool,
   seal: SealTool,
-  workflow: WorkflowTool,
-  system: SystemCenter
+  workflow: WorkflowTool
 }
 
 const active = ref('home')
@@ -238,6 +236,12 @@ onUnmounted(() => window.removeEventListener('ppx-navigate', onNavigate))
 const toggleTheme = () => {
   theme.value = theme.value === 'dark' ? 'light' : 'dark'
 }
+
+const DENSITY_LABELS = { compact: '紧凑', regular: '标准', comfy: '宽松' }
+const cycleDensity = () => {
+  const order = ['compact', 'regular', 'comfy']
+  density.value = order[(order.indexOf(density.value) + 1) % order.length]
+}
 </script>
 
 <template>
@@ -252,14 +256,18 @@ const toggleTheme = () => {
         </div>
       </template>
       <template #right>
-        <el-button text circle title="任务中心" aria-label="打开任务中心" @click="go('tasks')">
+        <el-button text circle title="任务中心" aria-label="打开任务中心" class="title-task-btn" @click="go('tasks')">
           <el-icon :size="18"><List /></el-icon>
+          <span v-if="runningTasks.length" class="title-task-badge" aria-hidden="true">{{ runningTasks.length }}</span>
         </el-button>
         <el-button text circle title="模块管理" aria-label="打开模块管理" @click="go('modules')">
           <el-icon :size="18"><SetUp /></el-icon>
         </el-button>
         <el-button text circle :title="`搜索 (${searchShortcutModifier} + K)`" aria-label="搜索功能" @click="cmdOpen = true">
           <el-icon :size="18"><Search /></el-icon>
+        </el-button>
+        <el-button text size="small" class="density-btn" :title="`界面密度：${DENSITY_LABELS[density] || '标准'}（点击切换）`" aria-label="切换界面密度" @click="cycleDensity">
+          {{ DENSITY_LABELS[density] || '标准' }}
         </el-button>
         <el-button text circle title="切换主题" aria-label="切换主题" @click="toggleTheme">
           <el-icon :size="18"><component :is="theme === 'dark' ? Sunny : Moon" /></el-icon>
@@ -282,7 +290,7 @@ const toggleTheme = () => {
             <div class="tool-name">{{ activeTool.name }}</div>
             <div class="tool-desc">{{ activeTool.desc }}</div>
           </div>
-          <WorkspacePresets :tool="active" />
+          <WorkspacePresets :tool="active" :active-feature="activeFeature" />
           <ResultActions :assets="latestOutputTask?.outputs || []" :source-task-id="latestOutputTask?.id || ''" />
           <el-tag v-if="activeTool.badge" class="tool-badge" size="small" effect="plain">{{ activeTool.badge }}</el-tag>
         </header>
@@ -399,5 +407,29 @@ const toggleTheme = () => {
   margin-left: 4px;
   color: var(--accent);
   font-size: 10px;
+}
+.title-task-btn {
+  position: relative;
+}
+.title-task-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 99px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+}
+.density-btn {
+  padding: 0 7px;
+  height: 24px;
+  font-size: 11.5px;
+  color: var(--ppx-text-secondary);
 }
 </style>

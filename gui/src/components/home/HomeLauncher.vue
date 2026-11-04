@@ -1,12 +1,14 @@
 <script setup>
-import { computed } from 'vue'
-import { ArrowRight, Clock, Grid, Lock, Search, Star, StarFilled } from '@element-plus/icons-vue'
+import { computed, ref } from 'vue'
+import { ArrowRight, Clock, Grid, Lock, Search, Star, StarFilled, UploadFilled } from '@element-plus/icons-vue'
 
 import { FEATURED_ACTIONS, featureById, toolById } from '@/config/tools'
 import { useToolRegistry } from '@/composables/useToolRegistry'
 import { favoriteIds, toggleFavorite } from '@/utils/favorites'
 import { recentActions, relativeTime } from '@/utils/recent'
+import { getResultRoutes } from '@/utils/resultRouting.mjs'
 import { recentTasks, runningTasks } from '@/utils/taskCenter'
+import { handoffAssets } from '@/utils/workspace'
 
 const emit = defineEmits(['open', 'search', 'modules', 'tasks'])
 const { enabledTools } = useToolRegistry()
@@ -45,10 +47,39 @@ const shortcutModifier = computed(() => {
 
 const openAction = (action) => emit('open', { tool: action.tool, feature: action.id || action.feature })
 const toggleActionFavorite = (action) => toggleFavorite(actionKey(action))
+
+const homeDragOver = ref(false)
+const droppedAssets = ref([])
+const droppedRoutes = computed(() => getResultRoutes(droppedAssets.value).filter((plan) => enabledIds.value.has(plan.route.tool)))
+
+const onHomeDragOver = (event) => {
+  if (event.dataTransfer?.types?.includes('Files')) {
+    homeDragOver.value = true
+  }
+}
+const onHomeDrop = (event) => {
+  homeDragOver.value = false
+  const rawFiles = Array.from(event.dataTransfer?.files || [])
+  const assets = rawFiles
+    .map((f) => {
+      const path = f.path || f.name || ''
+      const name = f.name || path.split(/[\\/]/).pop() || ''
+      return path ? { path, name, kind: 'file', exists: true } : null
+    })
+    .filter(Boolean)
+  if (assets.length) {
+    droppedAssets.value = assets
+  }
+}
+const dispatchDroppedTo = (routeId) => {
+  if (handoffAssets(droppedAssets.value, routeId)) {
+    droppedAssets.value = []
+  }
+}
 </script>
 
 <template>
-  <div class="home-scroll">
+  <div class="home-scroll" :class="{ 'home-drag-over': homeDragOver }" @dragover.prevent="onHomeDragOver" @dragleave="homeDragOver = false" @drop.prevent="onHomeDrop">
     <div class="home-inner">
       <section class="hero">
         <div class="eyebrow">
@@ -62,6 +93,28 @@ const toggleActionFavorite = (action) => toggleFavorite(actionKey(action))
           <button class="search-command" type="button" aria-label="搜索工具或功能" @click="emit('search')">
             <el-icon :size="19"><Search /></el-icon><span>搜索工具或功能，例如「压缩」</span><kbd>{{ shortcutModifier }} K</kbd>
           </button>
+        </div>
+      </section>
+
+      <section v-if="droppedAssets.length" class="drop-dispatcher">
+        <div class="drop-head">
+          <div>
+            <strong
+              ><el-icon><UploadFilled /></el-icon> 已拖入 {{ droppedAssets.length }} 个文件</strong
+            >
+            <small
+              >{{
+                droppedAssets
+                  .slice(0, 3)
+                  .map((a) => a.name)
+                  .join('、')
+              }}{{ droppedAssets.length > 3 ? ' 等' : '' }} — 请选择要执行的操作：</small
+            >
+          </div>
+          <el-button text size="small" @click="droppedAssets = []">清除</el-button>
+        </div>
+        <div class="drop-routes">
+          <el-button v-for="plan in droppedRoutes" :key="plan.route.id" type="primary" plain size="small" @click="dispatchDroppedTo(plan.route.id)"> {{ plan.route.label }}（{{ plan.acceptedCount }}） </el-button>
         </div>
       </section>
 
@@ -146,6 +199,41 @@ const toggleActionFavorite = (action) => toggleFavorite(actionKey(action))
 .home-scroll {
   height: 100%;
   overflow: auto;
+  transition: background var(--ppx-transition-fast);
+}
+.home-scroll.home-drag-over {
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+}
+.drop-dispatcher {
+  margin-top: 16px;
+  padding: 16px 20px;
+  border: 1px dashed var(--accent);
+  border-radius: 14px;
+  background: var(--ppx-bg-surface);
+}
+.drop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.drop-head strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ppx-text-primary);
+  font-size: 14px;
+}
+.drop-head small {
+  margin-left: 8px;
+  color: var(--ppx-text-secondary);
+  font-size: 12.5px;
+}
+.drop-routes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
 }
 .home-inner {
   container-type: inline-size;

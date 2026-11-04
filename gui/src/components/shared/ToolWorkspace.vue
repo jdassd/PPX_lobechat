@@ -12,7 +12,7 @@ defineProps({
   modelValue: { type: String, required: true },
   tabs: { type: Array, required: true },
   accent: { type: String, default: 'var(--accent)' },
-  contentWidth: { type: String, default: '760px' }
+  contentWidth: { type: String, default: '1040px' }
 })
 const emit = defineEmits(['update:modelValue'])
 </script>
@@ -41,7 +41,7 @@ const emit = defineEmits(['update:modelValue'])
   min-height: 0;
 }
 .subtabs {
-  width: 188px;
+  width: 172px;
   flex-shrink: 0;
   border-right: 1px solid var(--ppx-glass-border);
   padding: 14px 10px;
@@ -81,6 +81,7 @@ const emit = defineEmits(['update:modelValue'])
   background: var(--ppx-bg-active);
   color: var(--accent);
   font-weight: 600;
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .form-area {
   flex: 1;
@@ -90,6 +91,7 @@ const emit = defineEmits(['update:modelValue'])
   padding: 24px;
 }
 .form-inner {
+  width: 100%;
   margin: 0 auto;
 }
 @media (max-width: 760px) {

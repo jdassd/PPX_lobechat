@@ -3,6 +3,7 @@ import { ArrowRight, List, SetUp } from '@element-plus/icons-vue'
 
 import { HOME } from '@/config/tools'
 import { useToolRegistry } from '@/composables/useToolRegistry'
+import { runningTasks } from '@/utils/taskCenter'
 
 defineProps({
   active: { type: String, default: 'home' },
@@ -38,6 +39,7 @@ const { groupedTools } = useToolRegistry()
       <button class="nav muted" :class="{ on: active === 'tasks' }" :aria-current="active === 'tasks' ? 'page' : undefined" :aria-label="collapsed ? '任务中心' : undefined" @click="emit('select', 'tasks')">
         <el-icon :size="18"><List /></el-icon>
         <span v-if="!collapsed">任务中心</span>
+        <span v-if="runningTasks.length && !collapsed" class="nav-count" aria-hidden="true">{{ runningTasks.length }}</span>
       </button>
       <button class="nav muted" :class="{ on: active === 'modules' }" :aria-current="active === 'modules' ? 'page' : undefined" :aria-label="collapsed ? '工具与能力' : undefined" @click="emit('select', 'modules')">
         <el-icon :size="18"><SetUp /></el-icon>
@@ -151,6 +153,19 @@ const { groupedTools } = useToolRegistry()
   margin-left: auto;
   border-radius: 50%;
   background: #8a5cf5;
+}
+.nav-count {
+  margin-left: auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
 }
 .sidebar-utilities {
   flex-shrink: 0;

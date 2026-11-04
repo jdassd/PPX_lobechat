@@ -22,6 +22,9 @@ const form = useDraft('image/parts/CompressPanel/form', {
   mode: 'quality',
   quality: 80,
   targetSizeKB: 512,
+  resizeEnabled: false,
+  maxWidth: 1920,
+  maxHeight: 1920,
   outputDir: '',
   generatedDir: '',
   result: []
@@ -53,6 +56,11 @@ const selectDir = async () => {
 
 const removeFile = (file) => {
   form.files = form.files.filter((item) => item !== file)
+}
+
+const setMaxDim = (size) => {
+  form.maxWidth = size
+  form.maxHeight = size
 }
 
 const pickPaths = (files = []) => files.map((item) => item?.path || item)
@@ -87,6 +95,8 @@ const runCompress = async () => {
       mode: form.mode,
       quality: form.quality,
       targetSizeKB: form.targetSizeKB,
+      maxWidth: form.resizeEnabled ? form.maxWidth : 0,
+      maxHeight: form.resizeEnabled ? form.maxHeight : 0,
       outputDir: form.outputDir
     }
     const { ok, data: res, message } = await callTaskApi('image_batch_compress', payload, form.files)
@@ -111,7 +121,7 @@ const runCompress = async () => {
       <h4>体积压缩</h4>
       <p>按质量或目标体积压缩，文件更小、清晰度可控</p>
     </header>
-    <FileSelector label="图片列表" v-model:files="form.files" incoming-route="image/compress" :removable="true" @select="selectImages" @remove="removeFile" />
+    <FileSelector v-model:files="form.files" label="图片列表" incoming-route="image/compress" :removable="true" @select="selectImages" @remove="removeFile" />
     <el-form :model="form" label-width="120px" class="form-block">
       <el-form-item label="压缩模式">
         <el-radio-group v-model="form.mode">
@@ -124,6 +134,19 @@ const runCompress = async () => {
       </el-form-item>
       <el-form-item v-else label="目标大小 (KB)">
         <el-input-number v-model="form.targetSizeKB" :min="32" :max="8192" />
+      </el-form-item>
+      <el-form-item label="尺寸缩放">
+        <div class="field-row" style="flex-wrap: wrap; gap: 10px">
+          <el-switch v-model="form.resizeEnabled" active-text="限制最大宽高（等比缩小）" />
+          <template v-if="form.resizeEnabled">
+            <span>最大宽</span>
+            <el-input-number v-model="form.maxWidth" :min="64" :max="16384" :step="100" size="small" />
+            <span>最大高</span>
+            <el-input-number v-model="form.maxHeight" :min="64" :max="16384" :step="100" size="small" />
+            <el-button size="small" text type="primary" @click="setMaxDim(1920)">1920px</el-button>
+            <el-button size="small" text type="primary" @click="setMaxDim(1280)">1280px</el-button>
+          </template>
+        </div>
       </el-form-item>
       <el-form-item label="输出目录">
         <div class="field-row">
@@ -143,6 +166,7 @@ const runCompress = async () => {
       :columns="[
         { label: '原文件', prop: 'source' },
         { label: '输出文件', prop: 'output' },
+        { label: '尺寸', prop: 'dimensions', width: 150 },
         { label: '原大小', prop: 'originalSize', width: 120 },
         { label: '新大小', prop: 'compressedSize', width: 120 }
       ]"

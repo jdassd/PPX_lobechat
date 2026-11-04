@@ -63,4 +63,10 @@
 3. 每轮记录“删除了什么、合并到哪里、新能力减少了哪一步人工操作、哪些旧数据继续可用”。没有明确收益的候选不进入实现。
 4. 将功能减法与完整实用增量合并验证后发布；单次推荐位或文案调整不单独发版。提交推送后用附注 Tag 触发 GitHub 自动发布，三平台通过才生成正式 Release。
 
-更复杂的自动链路推荐、通用 AI 决策、全盘常驻索引和新增孤立模块继续后置。实际删除清单与下一版本范围在实施前依据代码引用和兼容结果确定，不能把本方案写成已经完成的删除。
+更复杂的自动链路推荐、通用 AI 决策、全盘常驻索引和新增孤立模块继续后置。实际删除清单与下一版本范围在实施前依据代码引用和兼容结果确定。
+
+## v2.19.0 已落地记录（2026-11-04）
+
+- **已清理冗余与低价值实现**：删除 8 个未引用/已替代遗留组件（`image/parts/FormatPanel.vue`、`image/parts/PdfPanel.vue`、`pdf/parts/ImagePanel.vue`、`pdf/parts/WordPanel.vue`、`shared/ProgressBar.vue`、`system/SystemCenter.vue`、`system/parts/ProcessPanel.vue`、`system/parts/StartupPanel.vue`），下线 Windows 专用 `系统诊断（高级）` 模块；印章图片生成功能按用户指令保持不变。
+- **已优化推荐与首屏优先级**：首页推荐位将 `JWT 诊断` 替换为 `JSON 格式化`；`PDF 工具` 首屏改为 `PDF 压缩`、`合并 PDF`、`页面工作台`、`扫描件 OCR`，将 `PDF → 扫描件` 移至末尾；在拆分/切割、转换中心合并 PDF 与模块/维护中心之间补齐一键互跳。
+- **已实现高频办公与批处理恢复增量**：新增 `excel_compare`（Excel 两表核对）、`word_batch_replace`（Word 批量查找替换）、`image_batch_compress` 最大宽高缩放、任务失败项一键带回原工具草稿修正、任务中心 `CSV 逐文件核对明细` 导出、来源链路一键保存为工作流，以及桌面拖拽分发与工作区布局密度升级。

@@ -3,8 +3,8 @@
     <ScanPanel v-show="activeTab === 'scan'" />
     <CompressPanel v-show="activeTab === 'compress'" />
     <MergePanel v-show="activeTab === 'merge'" />
-    <SplitPanel v-show="activeTab === 'split'" />
-    <CutPanel v-show="activeTab === 'cut'" />
+    <SplitPanel v-show="activeTab === 'split'" @switch-tab="activeTab = $event" />
+    <CutPanel v-show="activeTab === 'cut'" @switch-tab="activeTab = $event" />
     <ExtractTextPanel v-show="activeTab === 'text'" />
     <OcrPanel v-show="activeTab === 'ocr'" source-type="pdf" />
     <ExtractImagesPanel v-show="activeTab === 'images'" />
@@ -12,12 +12,12 @@
     <SecurityPanel v-show="activeTab === 'security'" />
     <CajPanel v-show="activeTab === 'caj'" />
 
-    <section class="log-panel">
+    <section v-if="shared.logs.length" class="log-panel">
       <header>
         <h4>最近操作</h4>
         <p>保留最近 8 条，便于定位输出目录</p>
       </header>
-      <el-timeline v-if="shared.logs.length">
+      <el-timeline>
         <el-timeline-item v-for="item in shared.logs" :key="item.id" :timestamp="item.time" :type="item.type" size="large">
           <div class="log-entry">
             <strong>{{ item.message }}</strong>
@@ -26,7 +26,6 @@
           </div>
         </el-timeline-item>
       </el-timeline>
-      <el-empty v-else description="暂无记录" />
     </section>
   </ToolWorkspace>
 </template>
@@ -49,21 +48,21 @@ import SecurityPanel from './parts/SecurityPanel.vue'
 import CajPanel from './parts/CajPanel.vue'
 
 const TABS = [
-  { name: 'scan', label: 'PDF → 扫描件' },
   { name: 'compress', label: 'PDF 压缩' },
   { name: 'merge', label: '合并 PDF' },
+  { name: 'pages', label: '页面工作台' },
+  { name: 'ocr', label: '扫描件 OCR' },
   { name: 'split', label: '拆分 PDF' },
   { name: 'cut', label: '页码切割' },
   { name: 'text', label: '提取文本' },
-  { name: 'ocr', label: '扫描件 OCR' },
   { name: 'images', label: '提取图片' },
-  { name: 'pages', label: '页面工作台' },
   { name: 'security', label: '安全副本' },
-  { name: 'caj', label: 'CAJ 转 PDF' }
+  { name: 'caj', label: 'CAJ 转 PDF' },
+  { name: 'scan', label: 'PDF → 扫描件' }
 ]
 
 const props = defineProps({ initialTab: { type: String, default: '' } })
-const activeTab = useInitialTab(TABS, () => props.initialTab, 'scan')
+const activeTab = useInitialTab(TABS, () => props.initialTab, 'compress')
 
 // 全局共享：loading 为唯一开关，logs 显示在底部统一日志面板，需跨所有子面板共享。
 const shared = reactive({

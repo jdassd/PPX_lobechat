@@ -664,6 +664,212 @@ class Excel():
         except Exception as exc:
             return {'code': -1, 'msg': f'拆分失败：{exc}'}
 
+    def excel_compare(self, options: Dict = None):
+        '''核对两份 Excel 表格的主键与字段差异并导出核对报告'''
+        try:
+            opts = self._validate_payload(options)
+            base_path = self._ensure_excel_file(opts.get('filePath') or opts.get('baseFilePath', ''))
+            compare_path = self._ensure_excel_file(opts.get('compareFilePath', ''))
+            base_opts = {**opts, 'headerRow': max(1, int(opts.get('headerRow') or 1)), 'formulaPolicy': opts.get('formulaPolicy') or 'preserve'}
+            compare_opts = {**opts, 'headerRow': max(1, int(opts.get('compareHeaderRow') or opts.get('headerRow') or 1)), 'formulaPolicy': opts.get('formulaPolicy') or 'preserve'}
+
+            base_header, base_data, base_sheet = self._load_sheet(base_path, opts.get('sheetName'), base_opts)
+            compare_header, compare_data, compare_sheet = self._load_sheet(compare_path, opts.get('compareSheetName'), compare_opts)
+            base_schema = self._normalize_schema('', '|', base_header)
+            compare_schema = self._normalize_schema('', '|', compare_header)
+
+            raw_keys = opts.get('keyColumns') or []
+            if isinstance(raw_keys, str):
+                keys = [part.strip() for part in re.split(r'[,，|]', raw_keys) if part.strip()]
+            elif isinstance(raw_keys, (list, tuple)):
+                keys = [str(part).strip() for part in raw_keys if str(part).strip()]
+            else:
+                keys = []
+            if not keys:
+                shared = [col for col in base_schema if col in compare_schema]
+                if not shared:
+                    raise ValueError('两份表格没有共同字段，无法自动匹配主键')
+                keys = [shared[0]]
+            for key in keys:
+                if key not in base_schema:
+                    raise ValueError(f'主表缺少主键列：{key}')
+                if key not in compare_schema:
+                    raise ValueError(f'对照表缺少主键列：{key}')
+
+            raw_compare_cols = opts.get('compareColumns') or []
+            if isinstance(raw_compare_cols, str):
+                compare_cols = [part.strip() for part in re.split(r'[,，|]', raw_compare_cols) if part.strip()]
+            elif isinstance(raw_compare_cols, (list, tuple)):
+                compare_cols = [str(part).strip() for part in raw_compare_cols if str(part).strip()]
+            else:
+                compare_cols = []
+            if not compare_cols:
+                compare_cols = [col for col in base_schema if col in compare_schema and col not in keys]
+            else:
+                for col in compare_cols:
+                    if col not in base_schema or col not in compare_schema:
+                        raise ValueError(f'比对列须同时存在于两张表中：{col}')
+
+            trim_text = bool(opts.get('trimText', True))
+            ignore_case = bool(opts.get('ignoreCase', False))
+
+            def norm_val(val: Any) -> str:
+                text = self._normalize_cell(val)
+                if trim_text:
+                    text = text.strip()
+                if ignore_case:
+                    text = text.casefold()
+                return text
+
+            def row_key(row: Dict[str, Any]) -> Tuple[str, ...]:
+                return tuple(norm_val(row.get(k)) for k in keys)
+
+            base_records = self._rows_to_dicts(base_schema, base_data, base_sheet)
+            compare_records = self._rows_to_dicts(compare_schema, compare_data, compare_sheet)
+
+            base_map: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+            compare_map: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+            duplicate_base = 0
+            duplicate_compare = 0
+            for row in base_records:
+                k = row_key(row)
+                if not any(k):
+                    continue
+                if k in base_map:
+                    duplicate_base += 1
+                base_map[k] = row
+            for row in compare_records:
+                k = row_key(row)
+                if not any(k):
+                    continue
+                if k in compare_map:
+                    duplicate_compare += 1
+                compare_map[k] = row
+
+            missing_rows: List[Dict[str, Any]] = []
+            added_rows: List[Dict[str, Any]] = []
+            diffs: List[Dict[str, Any]] = []
+            modified_keys = set()
+            unchanged_rows = 0
+
+            for k, b_row in base_map.items():
+                checkpoint()
+                if k not in compare_map:
+                    missing_rows.append(b_row)
+                    continue
+                c_row = compare_map[k]
+                row_has_diff = False
+                key_label = ' | '.join(self._normalize_cell(b_row.get(col)) for col in keys)
+                for col in compare_cols:
+                    b_val = b_row.get(col)
+                    c_val = c_row.get(col)
+                    if norm_val(b_val) != norm_val(c_val):
+                        row_has_diff = True
+                        diffs.append({
+                            'key': key_label,
+                            'column': col,
+                            'baseValue': self._normalize_cell(b_val),
+                            'compareValue': self._normalize_cell(c_val),
+                        })
+                if row_has_diff:
+                    modified_keys.add(k)
+                else:
+                    unchanged_rows += 1
+
+            for k, c_row in compare_map.items():
+                if k not in base_map:
+                    added_rows.append(c_row)
+
+            output_dir = self._ensure_output_dir(base_path, opts.get('outputDir', ''), 'compare')
+            filename = str(opts.get('outputName') or f'{base_path.stem}_vs_{compare_path.stem}_核对报告.xlsx')
+            if not filename.lower().endswith('.xlsx'):
+                filename += '.xlsx'
+            dest = output_dir / Path(filename).name
+
+            def safe_cell(ws, value):
+                text = '' if value is None else str(value)
+                cell = WriteOnlyCell(ws, value=text if isinstance(value, (str, type(None))) else value)
+                if isinstance(value, str) and text.startswith(('=', '+', '-', '@')):
+                    cell.data_type = 's'
+                return cell
+
+            wb = Workbook(write_only=True)
+            try:
+                overview = wb.create_sheet('核对概览')
+                overview_rows = [
+                    ['指标', '结果'],
+                    ['主表文件', f'{base_path.name} ({base_sheet})'],
+                    ['对照表文件', f'{compare_path.name} ({compare_sheet})'],
+                    ['主键列', '、'.join(keys)],
+                    ['比对列数', len(compare_cols)],
+                    ['主表有效行数', len(base_map)],
+                    ['对照表有效行数', len(compare_map)],
+                    ['完全一致行数', unchanged_rows],
+                    ['存在差异行数', len(modified_keys)],
+                    ['差异单元格总数', len(diffs)],
+                    ['仅在主表（缺失）行数', len(missing_rows)],
+                    ['仅在对照表（新增）行数', len(added_rows)],
+                    ['主表重复主键数', duplicate_base],
+                    ['对照表重复主键数', duplicate_compare],
+                    ['生成时间', datetime.now().strftime('%Y-%m-%d %H:%M:%S')],
+                ]
+                for r in overview_rows:
+                    overview.append([safe_cell(overview, item) for item in r])
+
+                diff_sheet = wb.create_sheet('差异明细')
+                diff_sheet.append([safe_cell(diff_sheet, h) for h in ['主键值', '差异字段', '主表值', '对照表值']])
+                for item in diffs:
+                    diff_sheet.append([
+                        safe_cell(diff_sheet, item['key']),
+                        safe_cell(diff_sheet, item['column']),
+                        safe_cell(diff_sheet, item['baseValue']),
+                        safe_cell(diff_sheet, item['compareValue']),
+                    ])
+
+                missing_sheet = wb.create_sheet('仅在主表')
+                missing_sheet.append([safe_cell(missing_sheet, col) for col in base_schema])
+                for row in missing_rows:
+                    missing_sheet.append([safe_cell(missing_sheet, self._normalize_cell(row.get(col))) for col in base_schema])
+
+                added_sheet = wb.create_sheet('仅在对照表')
+                added_sheet.append([safe_cell(added_sheet, col) for col in compare_schema])
+                for row in added_rows:
+                    added_sheet.append([safe_cell(added_sheet, self._normalize_cell(row.get(col))) for col in compare_schema])
+
+                with atomic_output(dest) as (temporary, final):
+                    wb.save(temporary)
+                dest = final
+            finally:
+                wb.close()
+
+            summary = {
+                'baseSheet': base_sheet,
+                'compareSheet': compare_sheet,
+                'baseRows': len(base_map),
+                'compareRows': len(compare_map),
+                'unchangedRows': unchanged_rows,
+                'modifiedRows': len(modified_keys),
+                'diffCells': len(diffs),
+                'missingRows': len(missing_rows),
+                'addedRows': len(added_rows),
+                'duplicateBaseKeys': duplicate_base,
+                'duplicateCompareKeys': duplicate_compare,
+                'keyColumns': keys,
+                'compareColumns': compare_cols,
+            }
+            return {
+                'code': 0,
+                'msg': f'核对完成：一致 {unchanged_rows} 行，差异 {len(modified_keys)} 行，仅主表 {len(missing_rows)} 行，仅对照表 {len(added_rows)} 行',
+                'output': str(dest),
+                'outputDir': str(output_dir),
+                'summary': summary,
+                'diffs': diffs[:100],
+                'missingSample': self._public_rows(missing_rows[:30]),
+                'addedSample': self._public_rows(added_rows[:30]),
+            }
+        except Exception as exc:
+            return {'code': -1, 'msg': f'两表核对失败：{exc}'}
+
     # -------- internal helpers --------
 
     def _list_sheets(self, file_path: Path) -> List[str]:

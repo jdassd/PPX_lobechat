@@ -1,15 +1,16 @@
 <template>
   <ToolWorkspace v-model="activeTab" :tabs="TABS" accent="#2b579a">
-    <SplitPanel v-show="activeTab === 'split'" />
-    <CutPanel v-show="activeTab === 'cut'" />
+    <SplitPanel v-show="activeTab === 'split'" @switch-tab="activeTab = $event" />
+    <CutPanel v-show="activeTab === 'cut'" @switch-tab="activeTab = $event" />
     <MergePanel v-show="activeTab === 'merge'" />
+    <ReplacePanel v-show="activeTab === 'replace'" />
 
-    <section class="log-panel">
+    <section v-if="shared.logs.length" class="log-panel">
       <header>
         <h4>最近操作</h4>
         <p>保留最近 8 条，便于定位输出目录</p>
       </header>
-      <el-timeline v-if="shared.logs.length">
+      <el-timeline>
         <el-timeline-item v-for="item in shared.logs" :key="item.id" :timestamp="item.time" :type="item.type" size="large">
           <div class="log-entry">
             <strong>{{ item.message }}</strong>
@@ -18,7 +19,6 @@
           </div>
         </el-timeline-item>
       </el-timeline>
-      <el-empty v-else description="暂无记录" />
     </section>
   </ToolWorkspace>
 </template>
@@ -31,11 +31,13 @@ import { useWordApi } from './parts/useWordApi'
 import SplitPanel from './parts/SplitPanel.vue'
 import CutPanel from './parts/CutPanel.vue'
 import MergePanel from './parts/MergePanel.vue'
+import ReplacePanel from './parts/ReplacePanel.vue'
 
 const TABS = [
   { name: 'split', label: '拆分 Word（多文件）' },
   { name: 'cut', label: '切割 Word（留范围）' },
-  { name: 'merge', label: '合并 Word' }
+  { name: 'merge', label: '合并 Word' },
+  { name: 'replace', label: '批量替换' }
 ]
 
 const props = defineProps({ initialTab: { type: String, default: '' } })

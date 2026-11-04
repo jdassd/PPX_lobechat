@@ -29,6 +29,7 @@
     </ProcessPanel>
     <SplitPanel v-show="activeTab === 'split'" :rules="rules" />
     <MergePanel v-show="activeTab === 'merge'" :merge="state.merge" :loading="loading" :select-excel="selectExcel" :select-dir="selectDir" :remove-file="removeFile" :clear-list="clearList" :open-path="openPath" :run-merge-tables="runMergeTables" :load-table-columns="loadTableColumns" />
+    <ComparePanel v-show="activeTab === 'compare'" @log="pushLog" />
     <section v-if="state.logs.length" class="panel log-panel">
       <header>
         <h4>操作日志</h4>
@@ -56,6 +57,7 @@ import ProfilePanel from './parts/ProfilePanel.vue'
 import ProcessPanel from './parts/ProcessPanel.vue'
 import SplitPanel from './parts/SplitPanel.vue'
 import MergePanel from './parts/MergePanel.vue'
+import ComparePanel from './parts/ComparePanel.vue'
 import { useExcelRequest } from './useExcelRequest'
 
 const excelFilter = ['Excel 文件 (*.xlsx;*.xlsm;*.xltx;*.xltm)']
@@ -64,7 +66,8 @@ const TABS = [
   { name: 'profile', label: '数据质检' },
   { name: 'process', label: '清洗与处理' },
   { name: 'split', label: '按列拆分' },
-  { name: 'merge', label: '分表合并' }
+  { name: 'merge', label: '分表合并' },
+  { name: 'compare', label: '两表核对' }
 ]
 const props = defineProps({ initialTab: { type: String, default: '' } })
 const activeTab = useInitialTab(TABS, () => props.initialTab, 'structure')
