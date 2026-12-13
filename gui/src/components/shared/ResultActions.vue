@@ -221,7 +221,6 @@ const send = async () => {
       <strong v-if="plan.unavailable">{{ plan.route.label }} · {{ plan.unavailable }}</strong>
       <strong v-else>将发送 {{ plan.acceptedCount }} 个文件到{{ plan.route.label }}</strong>
       <p>{{ plan.route.description }} 接收后不会自动执行。</p>
-      <p v-if="plan.skippedCount" class="skip-note">有 {{ plan.skippedCount }} 个结果会跳过，原因包括{{ skippedReasons }}。可重新选择操作或文件。</p>
       <p v-if="plan.route.capability?.maximumAssets === 1">此操作一次接收一个文件，将替换当前源文件，保留其他参数。</p>
       <div v-else-if="workbookPair" class="workbook-pair">
         <strong>主表</strong><span>{{ outgoing[0].path }}</span> <strong>对照表</strong><span>{{ outgoing[1].path }}</span>
@@ -233,6 +232,7 @@ const send = async () => {
     <p v-else-if="capabilities.loading && selection.length" role="status">正在检测可用操作…</p>
     <el-empty v-else :image-size="48" :description="!selection.length ? '请选择要继续处理的文件' : routes.length ? '兼容操作暂不可用，请启用模块或检查依赖' : '没有兼容操作，可先只选择一个文件再试'" />
     <template #footer>
+      <p v-if="plan?.skippedCount" class="skip-note" role="status">有 {{ plan.skippedCount }} 个结果会跳过，原因包括{{ skippedReasons }}。可重新选择操作或文件。</p>
       <span class="muted footer-note">文件留在本机，接收后仍需手动运行。</span>
       <el-button @click="opened = false">取消</el-button>
       <el-button type="primary" :disabled="checking || !!problem || !plan?.acceptedCount || !!plan?.unavailable" @click="send">交给下一工具</el-button>
@@ -338,7 +338,27 @@ const send = async () => {
   justify-self: start;
 }
 .skip-note {
+  flex: 0 0 100%;
+  margin: 0 0 8px;
+  text-align: left;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
   color: var(--el-color-warning-dark-2);
+}
+:global(.ppx-result-dialog .el-dialog__footer) {
+  flex-wrap: wrap;
+}
+@media (max-height: 800px) {
+  .asset-list {
+    max-height: 20vh;
+  }
+  .handoff-options,
+  .plan-note {
+    margin-top: 8px;
+  }
+  .plan-note {
+    padding: 10px;
+  }
 }
 .muted {
   color: var(--ppx-text-muted);
