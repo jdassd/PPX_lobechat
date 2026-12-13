@@ -80,7 +80,7 @@ class TaskOriginTests(unittest.TestCase):
         self.assertEqual([item['inputPath'] for item in task['inputOrigins']], [first])
         self.assertTrue(task['inputOriginWarnings'])
         self.assertEqual(primary_paths('excel_process', [{'filePath': first, 'mergeFiles': [{'path': second}]}]),
-                         {path_identity(first)})
+                         {path_identity(first), path_identity(second)})
         self.assertEqual(primary_paths('excel_merge_tables', [{'tables': [{'path': first}, {'path': second}]}]),
                          {path_identity(first), path_identity(second)})
 

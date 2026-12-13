@@ -6,7 +6,7 @@ import hashlib
 import io
 import json
 import math
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from PIL import Image, ImageColor, ImageOps
@@ -135,7 +135,7 @@ def read_image(path, *, rotation=0, mode=None, expected=None, decode_limit=None,
         raise ValueError(_STALE)
     if static_format:
         _check_static_container(path, static_format)
-    with Image.open(path, formats=[static_format] if static_format else None) as raw:
+    with closing(Image.open(path, formats=[static_format] if static_format else None)) as raw:
         animated = bool(getattr(raw, 'is_animated', False))
         if static_format:
             apng = raw.format == 'PNG' and raw.get_format_mimetype() == 'image/apng'
@@ -149,8 +149,6 @@ def read_image(path, *, rotation=0, mode=None, expected=None, decode_limit=None,
             raw.draft(None, limits)
         check_dimensions(*raw.size)
         image = ImageOps.exif_transpose(raw)
-        if image is not raw:
-            raw.close()
     try:
         checkpoint()
         if expected and image_revision(path) != expected:

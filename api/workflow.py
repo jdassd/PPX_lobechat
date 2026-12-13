@@ -1207,6 +1207,15 @@ class WorkflowMixin:
                     return api_error(f'步骤「{step["name"]}」使用相对路径，工作目录已改变，请核对文件后重新运行')
                 if prior and (prior['status'] != 'success' or changed):
                     existing = {**prior['result'], '_dependencyRerun': changed}
+                    # A regenerated duplicate report is one generated workbook,
+                    # never a directory or a variable list of search matches.
+                    if changed and step['method'] == 'file_compress':
+                        existing['_generatedReport'] = any(
+                            producer['method'] == 'file_deduplicate_report'
+                            and producer['id'] in rerun_ids
+                            and step['args'].get('items') == '{{steps.' + producer['id'] + '.outputPaths}}'
+                            for producer in workflow['steps'][:index]
+                        )
                     replay_args = step['args']
                     if changed and has_mapped_outputs(step['method'], step['args'], existing):
                         try:

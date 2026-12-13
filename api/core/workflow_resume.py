@@ -262,6 +262,8 @@ def _index_retry_files(args, previous):
 
 def _archive_issue(args, previous, *, inspect_sources):
     if previous.get('_dependencyRerun'):
+        if previous.get('_generatedReport') and not args.get('fingerprint'):
+            return ''
         return '上游文件清单已变化，请返回文件压缩重新预览归档成员'
     # pack_files validates a supplied fingerprint against the actual member
     # list and destination before writing. A changed selection fails.

@@ -488,7 +488,7 @@ class WordTool():
             boundaries = [index for index, block in enumerate(blocks) if self._is_heading(block, styles, level)]
             segments = self._segments_by_boundaries(total, boundaries)
             if len(segments) < 2:
-                raise ValueError(f'缺少可拆分的 {level} 级标题，请检查标题样式或大纲级别')
+                raise ValueError(f'未检测到可拆分的 {level} 级标题，请检查标题样式或大纲级别')
         else:
             raise ValueError('未知的拆分模式')
         if len(segments) > 500:
