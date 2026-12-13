@@ -71,12 +71,13 @@ def verify_caj_pdf_flow(api, page, root, chosen, report_dir):
       };
     }''')
     page.get_by_role('button', name='打开任务中心', exact=True).click()
-    page.get_by_placeholder('搜索任务、输出路径或错误信息', exact=True).fill('CAJ 转 PDF')
-    card = page.locator('.task-card').filter(has_text='CAJ 转 PDF').filter(has_text='部分成功')
+    search = page.get_by_placeholder('搜索任务名称、输入输出路径或错误', exact=True)
+    search.fill('CAJ 转 PDF')
+    cards = page.locator('.task-card').filter(has=page.get_by_role('heading', name='CAJ 转 PDF', exact=True))
+    card = cards.filter(has=page.locator('.task-title-row .el-tag').filter(has_text=re.compile('^部分成功$')))
     expect(card).to_have_count(1, timeout=15000)
     card.get_by_role('button', name='重试', exact=True).click()
-    completed = page.locator('.task-card').filter(has_text='CAJ 转 PDF').filter(
-        has=page.locator('.task-title-row .el-tag').filter(has_text=re.compile('^已完成$')))
+    completed = cards.filter(has=page.locator('.task-title-row .el-tag').filter(has_text=re.compile('^已完成$')))
     expect(completed).to_have_count(1, timeout=60000)
     retry = next(task for task in api.task_list()['tasks'] if task.get('retryOf') == partial['id'])
     assert retry['status'] == 'success', retry
@@ -88,7 +89,7 @@ def verify_caj_pdf_flow(api, page, root, chosen, report_dir):
       window.pywebview.api.task_list = window.__cajOriginalTaskList;
       delete window.__cajOriginalTaskList;
     }''')
-    page.get_by_placeholder('搜索任务、输出路径或错误信息', exact=True).fill('')
+    search.fill('')
     navigation.get_by_role('button', name='PDF 工具', exact=True).click()
     page.get_by_role('navigation', name='子功能', exact=True).get_by_role('button', name='CAJ 转 PDF', exact=True).click()
     panel = page.locator('.caj-panel:visible')

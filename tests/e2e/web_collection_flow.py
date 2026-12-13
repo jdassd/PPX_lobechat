@@ -58,8 +58,10 @@ def verify_web_collection(api, browser_context):
     assert retry['status'] == 'success', retry
     assert retry['result']['total'] == 2, 'Retry duplicated list records'
     assert requests == {'one': 1, 'two': 2}, requests
-    assert retry['result']['rows'][1]['title'] == 'two detail'
     assert retry['result']['resultId'] != partial['result']['resultId']
+    preview = api.webauto_result_preview({'resultId': retry['result']['resultId']})
+    assert preview['code'] == 0 and preview['total'] == 2, preview
+    assert preview['rows'][1]['title'] == 'two detail'
     page.goto('http://ppx.test/login')
     expired = service_task(api.task_submit({'method': 'webauto_collect', 'args': [{}]})['taskId'])
     assert expired['status'] == 'failed' and '登录' in expired['message'], expired

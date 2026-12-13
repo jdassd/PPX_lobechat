@@ -41,9 +41,8 @@ def _assert_no_page_overflow(page, viewport, view_name):
 def _assert_home_adapts_to_content(page, viewport):
     metrics = page.evaluate('''() => {
       const heading = document.querySelector('.home-inner h1');
-      const accent = heading?.querySelector('span');
       const range = document.createRange();
-      if (accent) range.selectNodeContents(accent);
+      if (heading) range.selectNodeContents(heading);
       const grid = document.querySelector('.home-inner .action-grid');
       const clippedLabels = [...(grid?.querySelectorAll('.action-meta b') || [])]
         .filter((label) => label.scrollWidth > label.clientWidth + 1)
@@ -56,7 +55,7 @@ def _assert_home_adapts_to_content(page, viewport):
         containerWidth: home ? home.clientWidth - parseFloat(homeStyle.paddingLeft) - parseFloat(homeStyle.paddingRight) : 0,
         headingWidth: heading?.clientWidth ?? 0,
         headingScrollWidth: heading?.scrollWidth ?? 0,
-        accentLines: range.getClientRects().length,
+        headingLines: range.getClientRects().length,
         searchLabelWhiteSpace: searchLabelStyle?.whiteSpace ?? '',
         searchLabelHeight: searchLabel?.clientHeight ?? 0,
         searchLabelFontSize: searchLabelStyle ? parseFloat(searchLabelStyle.fontSize) : 0,
@@ -64,7 +63,7 @@ def _assert_home_adapts_to_content(page, viewport):
         clippedLabels,
       };
     }''')
-    assert metrics['accentLines'] == 1, f'首页标题强调部分出现孤字换行 at {viewport}: {metrics}'
+    assert metrics['headingLines'] == 1, f'首页标题出现孤字换行 at {viewport}: {metrics}'
     assert metrics['searchLabelWhiteSpace'] == 'nowrap' and metrics['searchLabelHeight'] <= metrics['searchLabelFontSize'] * 1.5, f'首页搜索提示在窄窗口内被拆行 at {viewport}: {metrics}'
     assert metrics['headingScrollWidth'] <= metrics['headingWidth'] + 1, f'首页标题水平溢出 at {viewport}: {metrics}'
     expected_columns = 1 if metrics['containerWidth'] <= 560 else 2 if metrics['containerWidth'] <= 960 else 4
@@ -129,8 +128,8 @@ def _verify_minimum_viewport(page, width, height, report_dir):
     json_tab = tabs.get_by_role('button', name='JSON 工具', exact=True)
     reachable.append(_assert_reachable(page, json_tab, '文本JSON工具入口', viewport))
     json_tab.click()
-    json_panel = page.locator('.panel:visible').filter(has=page.get_by_role('heading', name='JSON 格式化、压缩与查询', exact=True))
-    json_button = json_panel.get_by_role('button', name='执行', exact=True)
+    json_panel = page.locator('.panel:visible').filter(has=page.get_by_role('heading', name='JSON 格式化、校验与查询', exact=True))
+    json_button = json_panel.locator('.actions').get_by_role('button', name='美化', exact=True)
     reachable.append(_assert_reachable(page, json_button, 'JSON执行按钮', viewport))
     checked.append(_assert_no_page_overflow(page, viewport, '文本JSON'))
     page.screenshot(path=str(report_dir / f'desktop-layout-text-json-{width}x{height}.png'), full_page=True, animations='disabled')

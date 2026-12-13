@@ -133,24 +133,27 @@ class TaskOriginTests(unittest.TestCase):
         self.assertEqual(child['status'], 'partial', child)
         self.api.task_clear({'ids': [source['id']]})
         self.assertTrue(Path(first).exists())
-        self.assertEqual(len(self.api.task_get(child['id'])['task']['inputOrigins']), 2)
+        snapshot = self.api.task_get(child['id'])['task']
+        self.assertEqual([item['inputPath'] for item in snapshot['inputOrigins']], [first])
+        self.assertIn('已解除对应来源关联', snapshot['inputOriginWarnings'][0])
         self.api.task_shutdown()
         self.api.workflow_stop()
         self.api = API()
         stored = self.api.task_get(child['id'])['task']
-        self.assertTrue(all(not item['sourceAvailable'] for item in stored['inputOrigins']))
+        self.assertEqual([item['inputPath'] for item in stored['inputOrigins']], [first])
+        self.assertFalse(stored['inputOrigins'][0]['sourceAvailable'])
+        self.assertEqual(stored['inputOrigins'][0]['sourceMethod'], source['method'])
         Image.new('RGB', (8, 12), 'blue').save(second)
         retry = self.api.task_retry(child['id'])
         task = self.wait(retry['taskId'])
         self.assertEqual(task['status'], 'success', task)
         self.assertEqual(task['retryOf'], child['id'])
         self.assertEqual(task['args'][0]['files'], [second])
-        self.assertEqual([item['inputPath'] for item in task['inputOrigins']], [second])
-        self.assertFalse(task['inputOrigins'][0]['sourceAvailable'])
-        self.assertEqual(task['inputOrigins'][0]['sourceMethod'], source['method'])
+        # A new file at the deleted path cannot inherit the old output's origin.
+        self.assertEqual(task['inputOrigins'], [])
         self.api.task_queue_pause()
-        spoof = self.api.task_submit({'method': 'image_rotate_flip', 'args': [{'files': [second]}],
-            'inputOrigins': task['inputOrigins'], 'retryOf': child['id'], 'retry_source': stored})['task']
+        spoof = self.api.task_submit({'method': 'image_rotate_flip', 'args': [{'files': [first]}],
+            'inputOrigins': stored['inputOrigins'], 'retryOf': child['id'], 'retry_source': stored})['task']
         self.assertEqual(spoof['inputOrigins'], [])
 
     def test_sensitive_retry_still_disabled_and_catalog_coverage(self):

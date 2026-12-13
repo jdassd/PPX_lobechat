@@ -37,7 +37,7 @@ def verify_excel_processing(api, page, root, chosen, report_dir):
     tabs.get_by_role('button', name='清洗与处理', exact=True).click()
     view = page.locator('.active-tool-view')
     panel = view.locator('.panel:visible').filter(has=page.get_by_role('heading', name='清洗 / 分组 / 排序 / 导出', exact=True))
-    header = view.locator('.el-form-item').filter(has_text='表头所在行').locator('input')
+    header = view.locator('.el-form-item:visible').filter(has_text='表头所在行').locator('input')
     header.fill('2')
     header.press('Tab')
     chosen[:] = [source]
@@ -98,6 +98,11 @@ def verify_excel_processing(api, page, root, chosen, report_dir):
     expect(panel.get_by_text('处理摘要', exact=True)).to_have_count(0)
     expect(panel.locator('.comparison-grid')).to_have_count(0)
     expect(panel.get_by_placeholder('留空则自动创建', exact=True)).to_have_value(output_dir)
+    expect(panel.locator('.issue')).to_contain_text('当前表头缺少去重字段 code')
+    expect(panel.get_by_role('button', name='执行处理', exact=True)).to_be_disabled()
+    panel.locator('.el-form-item').filter(has_text='去重字段').locator('.el-tag__close').click()
+    expect(panel.locator('.issue')).to_contain_text('排序字段“date”不在当前表头中')
+    panel.get_by_role('button', name='移除排序字段 date', exact=True).click()
     expect(panel.get_by_role('button', name='执行处理', exact=True)).to_be_enabled()
     chosen[:] = [bad]
     panel.get_by_role('button', name='选择 / 接收主 Excel', exact=True).click()
@@ -136,7 +141,7 @@ def verify_excel_processing(api, page, root, chosen, report_dir):
     profile.get_by_role('button', name='选择 / 接收 Excel', exact=True).click()
     expect(profile.get_by_role('button', name='开始质检', exact=True)).to_be_enabled()
     profile.get_by_role('button', name='开始质检', exact=True).click()
-    expect(profile.get_by_text('Records：3 行，3 列', exact=True)).to_be_visible(timeout=60000)
+    expect(profile.locator('.el-alert').filter(has_text='Records · 3 行，3 列')).to_be_visible(timeout=60000)
     profile.get_by_placeholder('报告输出目录', exact=True).fill(str(root / 'quality-output'))
     profile.get_by_role('button', name='导出质量报告', exact=True).click()
     expect(profile.get_by_role('button', name='打开报告', exact=True)).to_be_visible(timeout=60000)
@@ -150,14 +155,19 @@ def verify_excel_processing(api, page, root, chosen, report_dir):
     tabs.get_by_role('button', name='按列拆分', exact=True).click()
     split = view.locator('.panel:visible').filter(has=page.get_by_role('heading', name='按列拆分工作簿', exact=True))
     split.get_by_role('button', name='选择 / 接收 Excel', exact=True).click()
-    expect(split.get_by_role('button', name='开始拆分', exact=True)).to_be_enabled()
+    expect(split.get_by_role('button', name='开始拆分', exact=True)).to_be_disabled()
+    expect(split.locator('.el-form-item').filter(has_text='拆分列').get_by_role('combobox')).to_be_enabled()
     select_field(split, '拆分列', 'code')
+    expect(split.get_by_role('button', name='开始拆分', exact=True)).to_be_enabled()
     split.get_by_role('button', name='开始拆分', exact=True).click()
     expect(split.get_by_role('button', name='打开目录', exact=True)).to_be_visible(timeout=60000)
     expect(split.locator('.el-table__body tr')).to_have_count(2)
-    split_dir = Path(split.get_by_placeholder('自动创建', exact=True).input_value())
+    split_task = api.task_list({'method': 'excel_split_by_column', 'limit': 1})['tasks'][0]
+    assert split_task['status'] == 'success', split_task
+    split_dir = Path(split_task['result']['outputDir'])
     split_files = list(split_dir.glob('*.xlsx'))
     assert len(split_files) == 2, split_files
+    assert set(split_files) == {Path(path) for path in split_task['result']['files']}
     split_rows = []
     for path in split_files:
         workbook = load_workbook(path)

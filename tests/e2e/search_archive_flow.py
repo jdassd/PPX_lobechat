@@ -59,7 +59,7 @@ def verify_search_archive(api, page, root, report_dir):
         dialog.locator('.route-select').click()
         page.get_by_role('option', name='打包归档 · 2 个文件', exact=False).click()
         dialog.get_by_role('button', name='交给下一工具', exact=True).click()
-        archive.get_by_role('button', name='添加文件', exact=True).click()
+        archive.get_by_role('button', name='接收文件', exact=True).click()
         expect(archive.locator('.el-table__body tr')).to_have_count(2)
         assert {task['id'] for task in api.task_list()['tasks']} == before
         archive.get_by_role('button', name='选择根目录', exact=True).click()
@@ -68,7 +68,7 @@ def verify_search_archive(api, page, root, report_dir):
         page.evaluate('path => { window.pywebview.api.system_pySelectDirDialog = async () => path }', str(manual_output))
         archive.locator('.el-form-item').filter(has_text='输出目录').get_by_role('button', name='目录', exact=True).click()
         archive.locator('.el-radio-button').filter(has_text='7Z').click()
-        archive.locator('.el-form-item').filter(has_text='密码').locator('input').fill('test-only-unused-secret')
+        archive.locator('input[type="password"]').fill('test-only-unused-secret')
         archive.locator('.el-radio-button').filter(has_text='ZIP').click()
         archive.get_by_role('button', name='开始压缩', exact=True).click()
         completed_task = None

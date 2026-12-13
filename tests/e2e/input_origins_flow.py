@@ -54,7 +54,7 @@ def verify_input_origins(api, page, root, chosen, picker_calls, report_dir):
 
     def card_for(task):
         page.get_by_role('button', name='打开任务中心', exact=True).click()
-        query = page.get_by_placeholder('搜索任务、输出路径或错误信息', exact=True)
+        query = page.get_by_placeholder('搜索任务名称、输入输出路径或错误', exact=True)
         query.fill(task['method'])
         page.wait_for_timeout(200)
         page.get_by_role('button', name='刷新', exact=True).click()
@@ -133,7 +133,7 @@ def verify_input_origins(api, page, root, chosen, picker_calls, report_dir):
     excel_parent = seed('excel_process', {'filePath': str(workbook), 'exportCombined': True, 'outputDir': str(fixtures / 'excel-output')})
     send(excel_parent, 'Excel 数据质检')
     panel = page.locator('.panel:visible')
-    header = page.locator('.active-tool-view .el-form-item').filter(has_text='表头所在行').locator('input')
+    header = page.locator('.active-tool-view .el-form-item:visible').filter(has_text='表头所在行').locator('input')
     header.fill('1')
     header.press('Tab')
     before = {task['id'] for task in tasks()}
@@ -156,11 +156,11 @@ def verify_input_origins(api, page, root, chosen, picker_calls, report_dir):
     doc_parent = seed('file_batch_copy', {'sourceDir': str(note_dir), 'targetDir': str(fixtures / 'document-output')})
     send(doc_parent, '建立文档索引')
     view = page.locator('.active-tool-view')
-    view.get_by_role('button', name='添加文件', exact=True).click()
+    view.get_by_role('button', name='接收上一步的文件', exact=True).click()
     indexed = after_click('document_index_build', view.get_by_role('button', name='更新索引', exact=True))
     assert_origin(indexed, doc_parent)
     assert api.document_index_search({'query': 'searchable'})['results']
-    view.locator('.file-list').get_by_role('button', name='移除', exact=True).click()
+    view.locator('.index-panel .entry').filter(has_text=doc_parent['outputs'][0]['path']).get_by_role('button', name='移除', exact=True).click()
     chosen[:] = [Path(doc_parent['outputs'][0]['path'])]
     view.get_by_role('button', name='添加文件', exact=True).click()
     reindexed = after_click('document_index_build', view.get_by_role('button', name='更新索引', exact=True))
@@ -171,7 +171,7 @@ def verify_input_origins(api, page, root, chosen, picker_calls, report_dir):
     panel.get_by_text('图片', exact=True).click()
     chosen[:] = [image]
     before_picker = len(picker_calls)
-    panel.locator('.el-form-item').filter(has_text='水印图片').get_by_role('button', name='选择', exact=True).click()
+    panel.get_by_role('button', name='选择水印图', exact=True).click()
     assert len(picker_calls) == before_picker + 1
     expect(page.locator('.incoming-notice')).to_be_visible()
     page.get_by_role('button', name='使用上一步结果：1 个文件', exact=True).click()
@@ -191,7 +191,7 @@ def verify_input_origins(api, page, root, chosen, picker_calls, report_dir):
     page.screenshot(path=str(report_dir / 'origins-missing.png'))
     dialog.get_by_role('button', name='关闭', exact=True).click()
     page.set_viewport_size({'width': 1440, 'height': 1000})
-    page.get_by_placeholder('搜索任务、输出路径或错误信息', exact=True).fill('')
+    page.get_by_placeholder('搜索任务名称、输入输出路径或错误', exact=True).fill('')
     result = {'passed': True, 'chains': ['image compression → rotation', 'image parent dialog → compression', 'Excel → profile → quality report', 'file copy → document index'], 'checks': ['receive and preview never execute', 'precise parent and path', 'business args exclude lineage', 'same-path native replacement clears lineage', 'auxiliary watermark picker does not consume or supply main origin', 'workspace drafts exclude origin metadata', 'remove then local selection clears lineage', 'filtered parent lookup and back', 'parent handoff closes origins dialog', 'removed parent keeps relation', '980×760 light/dark no overflow'], 'taskIds': [child['id'], compressed['id'], report['id'], indexed['id']]}
     (report_dir / 'origins.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
     return result

@@ -234,16 +234,16 @@ def main():
                 navigation = page.get_by_role("navigation", name="工具")
                 navigation.get_by_role("button", name="图片处理", exact=True).click()
                 page.get_by_text("目标体积", exact=True).click()
-                value = page.locator('input[role="spinbutton"]:visible').first
+                value = page.get_by_role("spinbutton", name="目标大小（KB）", exact=True)
                 value.fill("128")
                 value.press("Tab")
                 navigation.get_by_role("button", name="PDF 工具", exact=True).click()
                 navigation.get_by_role("button", name="图片处理", exact=True).click()
-                expect(page.locator('input[role="spinbutton"]:visible').first).to_have_value("128")
+                expect(value).to_have_value("128")
                 page.reload()
                 navigation.get_by_role("button", name="图片处理", exact=True).click()
-                expect(page.locator('input[role="spinbutton"]:visible').first).to_have_value("128")
-                page.locator("button:visible").filter(has_text="选择文件").first.click()
+                expect(value).to_have_value("128")
+                page.locator(".compress-panel:visible").get_by_role("button", name="选择文件", exact=True).click()
                 page.get_by_role("button", name="开始压缩", exact=True).click()
                 page.get_by_role("button", name="打开任务中心", exact=True).click()
                 try:
@@ -269,11 +269,14 @@ def main():
                 with Image.open(retry["outputs"][0]["path"]) as output:
                     assert output.size == (250, 150)
                     assert output.mode == "RGBA"
-                page.get_by_role("button", name="检查结果 / 继续处理", exact=False).first.click()
-                page.locator(".el-dialog:visible .el-select__wrapper").click()
+                completed = page.locator(".task-card").filter(has=page.locator(".task-title-row .el-tag").filter(has_text=re.compile("^已完成$")))
+                completed.get_by_role("button", name="检查结果 / 继续处理", exact=False).click()
+                dialog = page.locator(".ppx-result-dialog:visible")
+                expect(dialog.get_by_role("combobox", name="下一步操作")).to_be_enabled()
+                dialog.locator(".route-select .el-select__wrapper").click()
                 page.get_by_role("option").filter(has_text=re.compile('^压缩图片 · 1 个文件')).click()
                 page.get_by_role("button", name="交给下一工具", exact=True).click()
-                expect(page.get_by_text("待接收：1 个结果", exact=False)).to_be_visible()
+                expect(page.locator(".incoming-notice")).to_contain_text("待接收 1 个文件 → 压缩图片")
                 chosen = [pdf_source]
                 navigation.get_by_role('button', name='PDF 工具', exact=True).click()
                 page.get_by_role('button', name='页面工作台', exact=True).click()
@@ -294,8 +297,10 @@ def main():
                 page.get_by_role('button', name='移动', exact=True).click()
                 page.locator('input[placeholder="输出目录"]:visible').fill(str(root / 'pdf-output'))
                 page.get_by_role('button', name='生成新 PDF', exact=True).click()
-                expect(page.get_by_role('button', name='打开结果', exact=True)).to_be_visible(timeout=60000)
+                pdf_result = page.locator('.page-workbench .result-list').get_by_role('button')
+                expect(pdf_result).to_be_visible(timeout=60000)
                 pdf_task = next(task for task in api.task_list()['tasks'] if task['method'] == 'pdf_page_workbench')
+                expect(pdf_result).to_have_text(pdf_task['outputs'][0]['path'])
                 with fitz.open(pdf_task['outputs'][0]['path']) as result:
                     assert len(result) == 1000
                     assert 'PAGE 2' in result[0].get_text()
@@ -313,24 +318,25 @@ def main():
                 first_step = editor.locator('.step-card').first
                 first_step.locator('.step-row .el-select__wrapper').first.click()
                 page.get_by_role('option', name='批量压缩图片', exact=True).click()
-                first_step.locator('.operation-form .el-form-item').filter(has_text='输入文件').get_by_role('button', name='选择', exact=True).click()
+                first_step.locator('[data-field-name="files"]').get_by_role('button', name='选择', exact=True).click()
                 editor.get_by_role('button', name='+ 添加步骤', exact=True).click()
                 next_step = editor.locator('.step-card').nth(1)
                 next_step.locator('.step-row .el-select__wrapper').first.click()
                 choices_id = next_step.locator('.step-row [role="combobox"]').first.get_attribute('aria-controls')
                 page.locator('[id="' + choices_id + '"]').get_by_role('option', name='旋转与翻转图片', exact=True).click()
-                next_step.locator('.operation-form .el-form-item').filter(has_text='输入文件').locator('.reference .el-select__wrapper').click()
-                page.get_by_role('option', name='第一个步骤 · 结果文件列表', exact=True).click()
+                next_step.locator('[data-field-name="files"] .reference .el-select__wrapper').click()
+                page.get_by_role('option', name='步骤 1 · 结果文件列表', exact=True).click()
                 editor.get_by_role('button', name='保存', exact=True).click()
                 expect(editor.get_by_role('button', name='立即运行', exact=True)).to_be_enabled(timeout=15000)
                 editor.get_by_role('button', name='立即运行', exact=True).click()
                 expect(page.get_by_text('工作流执行完成', exact=True)).to_be_visible(timeout=60000)
                 workflow_task = next(task for task in api.task_list()['tasks'] if task['method'] == 'workflow_run')
                 assert workflow_task['status'] == 'success', workflow_task
-                assert len(workflow_task['result']['run']['steps']) == 2
-                rotated = workflow_task['result']['run']['steps'][1]['result']['outputAssets'][0]['path']
+                run = next(run for run in api.workflow_list()['runs'] if run['id'] == workflow_task['result']['run']['id'])
+                assert len(run['steps']) == 2, run
+                rotated = run['steps'][1]['result']['outputAssets'][0]['path']
                 with Image.open(rotated) as image:
-                    assert image.size == (200, 300), workflow_task['result']['run']['steps']
+                    assert image.size == (200, 300), run['steps']
                 for name in ('Word 工具', 'Excel 工具', '视频处理', '文件批处理', '文本工具', '文档中心', '网页数据采集', '印章图片生成', '转换中心', '设置与维护', '系统诊断（高级）'):
                     button = navigation.get_by_role('button', name=name, exact=True)
                     if button.count():

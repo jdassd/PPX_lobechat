@@ -81,17 +81,20 @@ def verify_webauto_picker(api, page, root: Path, report_dir: Path):
         # Patch only the browser launch call. Keeping the original Playwright
         # objects intact preserves its expose_binding callback machinery.
         BrowserType.launch_persistent_context = test_launch_persistent_context
-        navigation = page.get_by_role('navigation', name='工具')
+        navigation = page.get_by_role('navigation', name='工具', exact=True)
         navigation.get_by_role('button', name='网页数据采集', exact=True).click()
-        expect(page.get_by_text('网页自动化采集', exact=True)).to_be_visible()
+        collector = page.locator('.webauto:visible')
+        step = collector.locator('.wa-step:visible')
+        expect(collector.locator('.wa-title').get_by_text('网页数据采集', exact=True)).to_be_visible()
         status = api.webauto_status()
         assert status.get('code') == 0 and status.get('ready'), status
         assert status.get('installed'), f'CI fixture requires Chromium to be installed: {status}'
-        expect(page.get_by_role('button', name='打开浏览器开始点选', exact=True)).to_be_enabled()
+        start = step.get_by_role('button', name='打开浏览器开始点选', exact=True)
+        expect(start).to_be_enabled()
 
         fixture_url = f'http://127.0.0.1:{fixture.server_port}/list'
-        page.get_by_placeholder('例如：https://example.com/list').fill(fixture_url)
-        page.get_by_role('button', name='打开浏览器开始点选', exact=True).click()
+        step.get_by_placeholder('例如：https://example.com/list', exact=True).fill(fixture_url)
+        start.click()
         endpoint = _wait_for_cdp(profile)
 
         def picker_client():
@@ -160,39 +163,41 @@ def verify_webauto_picker(api, page, root: Path, report_dir: Path):
         picker_browser_state = picker_action('container')
         assert picker_browser_state.get('container'), f'Picker did not accept container click in its UI: {picker_browser_state}'
         try:
-            expect(page.get_by_text('共找到 2 条相似内容', exact=False)).to_be_visible(timeout=10000)
+            expect(step.get_by_text('共找到 2 条相似内容', exact=True)).to_be_visible(timeout=10000)
         except AssertionError as exc:
             raise AssertionError(f'Container click was not reflected in UI; browser={picker_browser_state}; api={api.webauto_pick_state()}') from exc
         picker_action('field-mode')
         picker_action('title-field')
         picker_action('link-field')
-        expect(page.get_by_text('field1（文本内容）', exact=False)).to_be_visible(timeout=10000)
-        expect(page.get_by_text('field2（链接地址）', exact=False)).to_be_visible(timeout=10000)
+        expect(step.get_by_text('field1（文本内容）', exact=False)).to_be_visible(timeout=10000)
+        expect(step.get_by_text('field2（链接地址）', exact=False)).to_be_visible(timeout=10000)
 
         picker_action('done')
-        expect(page.get_by_text('第二步：核对要采集的内容', exact=True)).to_be_visible(timeout=15000)
-        names = page.locator('.wa-step:visible .wa-card:nth-of-type(2) .el-table__body-wrapper td:first-child input')
+        expect(step.get_by_role('heading', name='第二步：核对要采集的内容', exact=True)).to_be_visible(timeout=15000)
+        names = step.get_by_placeholder('如：标题', exact=True)
         expect(names).to_have_count(2)
         names.nth(0).fill('标题')
         names.nth(1).fill('链接')
 
-        page.get_by_role('button', name='读取样本并检查', exact=True).click()
-        expect(page.get_by_text('已读取当前页的前 10 条样本，请核对字段', exact=True)).to_be_visible(timeout=20000)
-        sample_rows = page.locator('.wa-step:visible > .el-table .el-table__body-wrapper tr')
+        step.get_by_role('button', name='读取样本并检查', exact=True).click()
+        expect(page.get_by_text('已读取 2 行样本，请核对字段', exact=True)).to_be_visible(timeout=20000)
+        sample_rows = step.locator(':scope > .el-table .el-table__body-wrapper tr')
         expect(sample_rows).to_have_count(2)
-        page.get_by_role('button', name='下一步：正式采集', exact=True).click()
-        page.get_by_role('button', name='开始采集', exact=True).click()
-        completion_status = page.locator('.wa-step:visible .el-tag__content:text-is("已完成")')
+        step.get_by_role('button', name='下一步：正式采集', exact=True).click()
+        step.get_by_role('button', name='开始采集', exact=True).click()
+        completion_status = step.locator('.run-stat').get_by_text('已完成', exact=True)
         expect(completion_status).to_have_count(1, timeout=30000)
         expect(completion_status).to_be_visible()
-        expect(page.locator('.wa-step:visible .el-table__body-wrapper tr')).to_have_count(2)
-        page.get_by_role('button', name='检查完成，导出结果', exact=True).click()
-        page.get_by_role('button', name='选择目录', exact=True).click()
-        page.get_by_role('button', name='导出结果', exact=True).click()
-        expect(page.get_by_text('结果已导出', exact=True)).to_be_visible(timeout=15000)
+        expect(step.locator('.el-table__body-wrapper tr')).to_have_count(2)
+        step.get_by_role('button', name='核对全部数据并导出', exact=True).click()
+        editor = step.locator('.result-editor')
+        expect(editor.get_by_text('将导出 2 行、2 列', exact=True)).to_be_visible(timeout=15000)
+        editor.get_by_role('button', name='选择目录', exact=True).click()
+        editor.get_by_role('button', name='导出 2 行', exact=True).click()
+        output_path = root / 'outputs' / '采集结果.xlsx'
+        expect(editor.locator('.output')).to_contain_text(str(output_path.resolve()), timeout=15000)
         picker_action('screenshot')
 
-        output_path = root / 'outputs' / '采集结果.xlsx'
         assert output_path.is_file(), f'Exported XLSX missing: {output_path}'
         from openpyxl import load_workbook
 
