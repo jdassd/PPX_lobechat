@@ -15,7 +15,12 @@ from pathlib import Path
 from api.core.context import checkpoint, record_inputs
 from api.core.file_publish import no_replace
 from api.core.file_search import (
-    check_user_directory, file_matcher, internal_directory, is_link, parse_file_filters, temporary_file,
+    check_user_directory,
+    file_matcher,
+    internal_directory,
+    is_link,
+    parse_file_filters,
+    temporary_file,
 )
 from api.core.outputs import atomic_output, numbered_sibling
 

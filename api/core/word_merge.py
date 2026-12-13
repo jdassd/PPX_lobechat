@@ -53,7 +53,7 @@ def _paper(section):
         return '尺寸未指定', direction, None
     dimensions = tuple(sorted((width, height)))
     kind = next((label for label, pair in _SIZES.items()
-                 if all(abs(x - y) <= 0.5 for x, y in zip(dimensions, pair))), '自定义')
+                 if all(abs(x - y) <= 0.5 for x, y in zip(dimensions, pair, strict=False))), '自定义')
     if width != height and (width > height) != (orientation == 'landscape'):
         direction += '（与宽高不符）'
     return f'{kind} {width:g} × {height:g} mm', direction, dimensions
@@ -67,7 +67,7 @@ def _margins(section, mirrored):
         keys.append('gutter')
         labels.append('装订')
     values = [_distance(node, key) for key in keys]
-    margins = ' · '.join(label + ' ' + _measurement(value) for label, value in zip(labels, values))
+    margins = ' · '.join(label + ' ' + _measurement(value) for label, value in zip(labels, values, strict=False))
     return (margins + ' mm') if any(value is not None for value in values) else '未指定'
 
 
@@ -304,7 +304,7 @@ def inspect_queue(files, ensure_file):
 def verify_queue(paths, expected):
     if not isinstance(expected, list) or len(paths) != len(expected):
         raise ValueError('文件队列已变化，请重新检查版式或清除检查')
-    for index, (source, saved) in enumerate(zip(paths, expected), 1):
+    for index, (source, saved) in enumerate(zip(paths, expected, strict=False), 1):
         checkpoint()
         path = saved.get('path') if isinstance(saved, dict) else None
         if not isinstance(path, str) or not path or os.path.normcase(str(source)) != os.path.normcase(str(Path(path))):

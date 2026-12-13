@@ -13,7 +13,8 @@ import fitz
 from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_COLOR_INDEX
-from docx.opc.constants import CONTENT_TYPE as CT, RELATIONSHIP_TYPE as RT
+from docx.opc.constants import CONTENT_TYPE as CT
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.opc.packuri import PackURI
 from docx.opc.part import Part
 from docx.oxml.shape import CT_Inline
@@ -124,7 +125,7 @@ class _Grid:
         if not 1 <= columns <= 63 or self.slot_count > 2500:
             raise _UsePageImage('表格行列过多或结构不完整')
         spanning = len(boxes) != self.slot_count
-        if spanning and any(b - a <= 0.5 for axis in (self.x, self.y) for a, b in zip(axis, axis[1:])):
+        if spanning and any(b - a <= 0.5 for axis in (self.x, self.y) for a, b in zip(axis, axis[1:], strict=False)):
             raise _UsePageImage('合并单元格边界过近')
         xs = {x: i for i, x in enumerate(self.x)}
         ys = {y: i for i, y in enumerate(self.y)}
@@ -359,7 +360,7 @@ def _ocr_rows(item, rect):
         box = normalized_box(line.get('box'))
         bounds = None
         if box:
-            xs, ys = zip(*box)
+            xs, ys = zip(*box, strict=False)
             bounds = fitz.Rect(min(xs), min(ys), max(xs), max(ys))
             if bounds.is_empty or bounds.is_infinite:
                 bounds = None
@@ -530,8 +531,8 @@ class WordComposer:
         table.style = 'Table Grid'
         table.alignment = WD_TABLE_ALIGNMENT.CENTER
         table.autofit = False
-        widths = [width * (b - a) / grid.rect.width for a, b in zip(grid.x, grid.x[1:])]
-        for column, size in zip(table.columns, widths):
+        widths = [width * (b - a) / grid.rect.width for a, b in zip(grid.x, grid.x[1:], strict=False)]
+        for column, size in zip(table.columns, widths, strict=False):
             column.width = Pt(size)
         # Keep the original cell references. After merge(), row.cells repeats
         # the same object at every covered position and would duplicate content.
@@ -539,7 +540,7 @@ class WordComposer:
         for row in table.rows:
             checkpoint()
             cells = row.cells
-            for cell, size in zip(cells, widths):
+            for cell, size in zip(cells, widths, strict=False):
                 cell.width = Pt(size)
             layout.append(cells)
         for region in grid.cells:

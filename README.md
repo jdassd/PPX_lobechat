@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/Vue-3.0+-4FC08D?style=flat-square&logo=vue.js&logoColor=white" alt="Vue 3" />
   <img src="https://img.shields.io/badge/Python-3.10-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10" />
   <img src="https://img.shields.io/badge/Pywebview-5.0+-FFD43B?style=flat-square&logo=python&logoColor=blue" alt="Pywebview" />
-  <img src="https://img.shields.io/badge/version-2.19.0-2b6fff?style=flat-square" alt="Version 2.19.0" />
+  <img src="https://img.shields.io/badge/version-2.20.0-2b6fff?style=flat-square" alt="Version 2.20.0" />
   <img src="https://img.shields.io/badge/License-AGPL--3.0-green?style=flat-square" alt="License" />
 </p>
 
@@ -22,7 +22,7 @@
 
 **PPX** 把图片、办公文档、媒体和文件批处理放在同一个桌面工作台。文件默认在本机处理。可将上一步的结果直接送入下一项工具，重复操作可以保存成工作流。
 
-当前分支以 [v2.19.0](docs/releases/v2.19.0.md) 为基线。本轮开发中的改动覆盖 13 个模块、61 个功能入口，详见[逐项竞品对照](docs/benchmarks/README.md)。文档区分已有能力、本轮改动和仍需核对的限制。此处描述源码状态，已发布安装包以对应版本说明为准。
+[v2.20.0](docs/releases/v2.20.0.md) 的改动覆盖 13 个模块、61 个功能入口，详见[逐项竞品对照](docs/benchmarks/README.md)。文档区分已有能力、本轮改动和仍需核对的限制。此处描述源码状态，已发布安装包以对应版本说明为准。
 
 快速定位常见操作可查看[格式转换与选页](docs/benchmarks/conversion.md)、[PDF 页面处理](docs/benchmarks/pdf.md)、[Word 与 Excel](docs/benchmarks/office.md)、[工作区与任务中心](docs/benchmarks/workspace.md)。模块协作约定见[统一工具箱设计方案](docs/toolbox-design.md)。
 

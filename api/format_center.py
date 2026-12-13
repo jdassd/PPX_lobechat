@@ -13,18 +13,33 @@ from typing import Any, Dict, Iterable, List
 
 from api.core.context import checkpoint, current_context, iter_progress, operation_directory, record_inputs, run_process
 from api.core.conversion_inputs import (
-    FORMAT_PATTERN as _FORMAT_PATTERN, conversion_targets as _conversion_targets, format_token, input_files as _input_files,
+    FORMAT_PATTERN as _FORMAT_PATTERN,
+)
+from api.core.conversion_inputs import (
+    conversion_targets as _conversion_targets,
+)
+from api.core.conversion_inputs import (
+    format_token,
+)
+from api.core.conversion_inputs import (
+    input_files as _input_files,
 )
 from api.core.conversion_pages import (
-    OFFICE_SOURCES, PDF_NATIVE_TARGETS, export_office_pdf, missing_office_components,
-    native_pdf_conversion, page_options, prepare_engine_input,
+    OFFICE_SOURCES,
+    PDF_NATIVE_TARGETS,
+    export_office_pdf,
+    missing_office_components,
+    native_pdf_conversion,
+    page_options,
+    prepare_engine_input,
     select_pdf_pages,
 )
 from api.core.conversion_warnings import conversion_review, conversion_review_message, conversion_warnings
 from api.core.image_conversion import convert_image, is_static_conversion, native_image_targets
 from api.core.markdown_assets import publish_markdown
 from api.core.ocr_runtime import local_ocr_status
-from api.core.office_pdf import FILTERS as OFFICE_FILTERS, OfficePreview, office_pdf_inputs
+from api.core.office_pdf import FILTERS as OFFICE_FILTERS
+from api.core.office_pdf import OfficePreview, office_pdf_inputs
 from api.core.office_runtime import find_libreoffice, flyingmouse_environment
 from api.core.outputs import output_asset, write_output
 from api.core.pdf_render import check_source
@@ -582,7 +597,7 @@ class FormatCenterMixin:
                                  for entry in result['outputs']]
                     outputs.extend(converted)
                     assets = [output_asset(x['path']) for x in converted]
-                    for asset, entry in zip(assets, converted):
+                    for asset, entry in zip(assets, converted, strict=False):
                         if entry.get('markdownImageSignature'):
                             asset['markdownImageSignature'] = entry['markdownImageSignature']
                     delivered = Path(converted[0]['path']).suffix.lower().lstrip('.')

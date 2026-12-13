@@ -12,7 +12,14 @@ from pathlib import Path
 
 from api.core.archive_entries import ArchiveNames, iter_archive_entries
 from api.core.context import (
-    TaskCancelled, checkpoint, iter_progress, operation_directory, publish_output, record_inputs, record_item, run_process,
+    TaskCancelled,
+    checkpoint,
+    iter_progress,
+    operation_directory,
+    publish_output,
+    record_inputs,
+    record_item,
+    run_process,
 )
 from api.core.file_batch import PlanRow, TargetNames, check_child, checked_source, file_version, reviewed_positions
 from api.core.file_rename import validate_leaf

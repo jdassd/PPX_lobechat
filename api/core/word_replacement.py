@@ -179,7 +179,7 @@ def replace_document(document, rules, options, *, sample_limit=0):
                 for index, (fragments, cursor) in edits.items():
                     fragments.append(parts[index][cursor:])
                     parts[index] = ''.join(fragments)
-            for node, before, after in zip(nodes, original, parts):
+            for node, before, after in zip(nodes, original, parts, strict=False):
                 if before != after:
                     _write_node(node, after)
     return {'replaced': sum(counts), 'ruleCounts': counts, 'samples': samples}

@@ -163,7 +163,7 @@ class ChainPlanner:
                     link and link[:2] == (first[0], index) for index, link in enumerate(linked)):
                 return '{{steps.' + first[0] + '.outputPaths}}'
         result = []
-        for index, (item, ref) in enumerate(zip(value, linked)):
+        for index, (item, ref) in enumerate(zip(value, linked, strict=False)):
             path = bind(ref) if ref else self.variable(step_id, field, item, position=index)
             if field['type'] == 'tables' and not isinstance(item, dict):
                 result.append({'path': path})

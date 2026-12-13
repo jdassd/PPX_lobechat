@@ -8,7 +8,6 @@ from pathlib import Path
 
 from pyapp.config.config import Config
 
-
 _OFFICE_ENV = 'FLYINGMOUSE_LIBREOFFICE_PATH'
 _MAC_PROGRAM = Path('LibreOffice.app/Contents/MacOS')
 _COMPONENTS = ('writer', 'calc', 'impress')

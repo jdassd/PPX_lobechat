@@ -160,12 +160,23 @@ class TaskOriginTests(unittest.TestCase):
             {'items': [str(self.root / 'x')], 'password': 'secret'}]})
         self.api.task_cancel(submitted['taskId'])
         self.assertNotEqual(self.api.task_retry(submitted['taskId'])['code'], 0)
-        expected = {'image_batch_compress', 'image_add_watermark', 'image_rotate_flip',
-                    'format_center_images_to_pdf', 'format_center_merge_pdfs', 'pdf_compress',
-                    'ocr_pdf', 'pdf_merge', 'word_merge', 'excel_merge_tables', 'excel_column_profile',
-                    'excel_process', 'excel_split_by_column', 'document_index_build', 'format_center_convert',
-                    'video_compress', 'video_cut', 'file_compress', 'excel_quality_report', 'pdf_caj_to_pdf',
-                    'word_batch_replace', 'excel_compare'}
+        expected = {
+            'document_index_build', 'excel_column_profile', 'excel_compare',
+            'excel_merge_tables', 'excel_process', 'excel_quality_report',
+            'excel_split_by_column', 'file_compress', 'file_decompress',
+            'format_center_convert', 'format_center_images_to_pdf', 'format_center_merge_pdfs',
+            'image_add_watermark', 'image_batch_compress', 'image_batch_rename',
+            'image_concat', 'image_crop', 'image_format_convert',
+            'image_rotate_flip', 'image_to_pdf', 'ocr_image',
+            'ocr_pdf', 'ocr_table', 'pdf_caj_to_pdf',
+            'pdf_compress', 'pdf_convert_to_images', 'pdf_convert_to_scan',
+            'pdf_cut', 'pdf_extract_images', 'pdf_extract_text',
+            'pdf_merge', 'pdf_multi_cut', 'pdf_page_workbench',
+            'pdf_secure', 'pdf_split', 'pdf_to_word',
+            'video_compress', 'video_concat', 'video_cut',
+            'video_extract_audio', 'video_format_convert', 'word_batch_replace',
+            'word_cut', 'word_merge', 'word_split',
+        }
         self.assertEqual({name for name, value in OPERATIONS.items() if value.primaryInputFields}, expected)
 
 

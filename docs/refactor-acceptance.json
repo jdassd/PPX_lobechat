@@ -1,19 +1,15 @@
 {
   "schemaVersion": 1,
-  "version": "2.19.0",
+  "version": "2.20.0",
   "note": "发布决定与验收状态分开记录；未验证项目保持 pending，不因发版改为 passed。",
   "release": {
-    "tag": "v2.19.0",
+    "tag": "v2.20.0",
     "allowPendingAcceptance": true,
-    "reason": "落实功能精简、高频办公增量与工作区交互升级（保留印章图片生成不变）：清理 8 个废弃/未引用面板并下线系统高级诊断；新增 Excel 两表核对（excel_compare）、Word 批量替换（word_batch_replace）、图片压缩最大宽高缩放、失败项带回原工具草稿修正、CSV 逐文件核对清单、来源链路一键存为工作流、OS 文件拖拽分发与工作区布局密度升级。本机 209 项 Python 单测、26 项 GUI 合约、静态检查、生产构建及完整 E2E 回归均已通过。原生安装升级恢复、其他 DPI/多屏、CEF、广泛 OCR、LibreOffice 保持 pending。正式包由已推送 v2.19.0 标签提交的三平台 CI 生成。"
+    "reason": "按用户要求发布办公转换与批处理升级。三平台构建由 GitHub Actions 执行，原生安装、升级、恢复等未验收项目保留 pending。"
   },
   "preReleaseLocalEvidence": {
-    "inheritedBaseline": "docs/releases/assets/v2.18.3/publication.json",
-    "targetedUnitTests": "passed: full Python suite 209 tests, including excel_compare, word_batch_replace, and image_batch_compress max dimensions",
-    "frontendChecks": "passed: 26 GUI contracts, lint exit 0, 2.19.0 production build",
-    "fullLocalRegression": "passed: full workspace_flow.py and visual_sweep.py E2E verification",
-    "frontendBuild": "passed: pnpm -C ./gui run build for package version 2.19.0; generated production bundle",
-    "note": "Browser automated E2E uses headless Playwright verification and does not substitute for native manual acceptance. Native install/upgrade/restore, other DPI/multi-monitor, CEF, broad OCR and LibreOffice acceptance remain pending."
+    "inheritedBaseline": "docs/releases/v2.19.0.md",
+    "note": "本机仅静态核对，未运行测试或打包。自动检查结果见对应提交的 GitHub Actions。"
   },
   "phases": {
     "1": {

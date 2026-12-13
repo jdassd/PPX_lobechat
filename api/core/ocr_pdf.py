@@ -54,7 +54,7 @@ def _target(page, box, item):
         elif angle == 270:
             x, y = y, height - x
         points.append((x * page.rect.width / width, y * page.rect.height / height))
-    xs, ys = zip(*points)
+    xs, ys = zip(*points, strict=False)
     rect = fitz.Rect(min(xs), min(ys), max(xs), max(ys)) & page.rect
     return rect * page.derotation_matrix, (page.rotation - angle) % 360
 

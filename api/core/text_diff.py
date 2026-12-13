@@ -6,7 +6,6 @@ import re
 
 from api.core.context import checkpoint
 
-
 _WORDS = re.compile(r'[\u3400-\u9fff]|[^\W_\u3400-\u9fff]+|_+|[^\w\s]|\s+')
 _CHARACTERS = re.compile(r'.', re.DOTALL)
 _LINE_ENDINGS = ('\r', '\n', '\v', '\f', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029')

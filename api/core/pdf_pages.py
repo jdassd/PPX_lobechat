@@ -221,7 +221,7 @@ def _split_sections(reader, options, total):
     else:
         raise ValueError('不支持的拆分方式')
     boundaries = sorted(starts) + [total + 1]
-    for start, next_start in zip(boundaries, boundaries[1:]):
+    for start, next_start in zip(boundaries, boundaries[1:], strict=False):
         yield range(start, next_start), starts[start]
 
 

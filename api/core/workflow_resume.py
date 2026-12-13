@@ -10,8 +10,15 @@ from pathlib import Path
 from api.core.conversion_inputs import conversion_targets, pin_conversion_retry
 from api.core.conversion_warnings import conversion_review, conversion_review_message, conversion_warnings
 from api.core.export_resume import (
-    EXPORT_METHODS, MAPPED_EXPORTS, PART_METHODS, export_issue, mapped_versions, merge_publications, part_retry,
-    single_export_issue, uncertain_publication,
+    EXPORT_METHODS,
+    MAPPED_EXPORTS,
+    PART_METHODS,
+    export_issue,
+    mapped_versions,
+    merge_publications,
+    part_retry,
+    single_export_issue,
+    uncertain_publication,
 )
 from api.core.input_origins import path_identity
 from api.core.markdown_assets import images_changed
@@ -19,7 +26,6 @@ from api.core.outputs import output_asset
 from api.core.workflow_bindings import BINDING, resolve, walk_bindings
 from api.operations import OPERATIONS, enrich_result
 from api.utils import format_bytes
-
 
 _PLANS = {'file_batch_copy', 'file_batch_delete', 'file_batch_rename', 'file_auto_classify', 'image_batch_rename'}
 CHECK_BEFORE_REPLAY = _PLANS | EXPORT_METHODS | {'file_decompress', 'file_compress', 'document_index_build'}
@@ -153,8 +159,8 @@ def _rows(result):
     # Old one-file-per-input records sometimes stored assets only at the top level.
     if len(assets) == len(successes) and all(
             not _outputs(row) or list(map(_path, _outputs(row))) == [_path(asset)]
-            for row, asset in zip(successes, assets)):
-        for row, asset in zip(successes, assets):
+            for row, asset in zip(successes, assets, strict=False)):
+        for row, asset in zip(successes, assets, strict=False):
             if not _outputs(row):
                 row['outputs'] = [asset]
     indexed = defaultdict(deque)

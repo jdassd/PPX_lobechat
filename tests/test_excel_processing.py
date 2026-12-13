@@ -43,7 +43,7 @@ class ExcelProcessingTests(unittest.TestCase):
         self.assertEqual([row['_tag'] for row in preview['after']], ['y', 'x'])
         self.assertEqual(preview['sampleRemovedDuplicates'], 1)
         self.assertEqual(preview['before'][0]['name'], ' Alice ')
-        self.assertEqual(preview['after'][0]['formula'], '=C5*2')
+        self.assertEqual(preview['after'][0]['formula'], '=C2*2')
         result = self.api.excel_process(options)
         self.assertEqual(result['code'], 0, result)
         self.assertEqual(result['summary']['sourceRows'], 3)

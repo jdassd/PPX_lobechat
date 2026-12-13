@@ -115,7 +115,7 @@ class _DataSheet:
         widths = {}
         for rows in grids:
             checkpoint()
-            for index, values in enumerate(zip(*rows[:40]), 1):
+            for index, values in enumerate(zip(*rows[:40], strict=False), 1):
                 width = max(sum(2 if unicodedata.east_asian_width(char) in 'WF' else 1
                                 for char in (value or '')[:48]) for value in values)
                 widths[index] = min(50, max(widths.get(index, 12), width + 2))

@@ -7,7 +7,6 @@ import re
 from api.core.excel_options import comparison_columns, comparison_issue, header_row_number
 from api.core.workflow_bindings import BINDING, DeferredBinding
 
-
 _ALIASES = {
     'excel_compare': {'filePath': 'baseFilePath'},
     'excel_split_by_column': {'column': 'groupBy'},

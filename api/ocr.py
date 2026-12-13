@@ -11,8 +11,18 @@ from typing import Dict, Iterable, List, Sequence
 from api.core.context import TaskCancelled, checkpoint, current_context, iter_progress
 from api.core.ocr_pdf import existing_text, insert_searchable, recognize_page
 from api.core.ocr_review import (
-    ANGLES, IMAGE_TYPES, display_rgb, normalized_box, output_path, parse_pages, preview_image, reviewed_pages,
-    rotation, score_of, searchable_coordinates, threshold,
+    ANGLES,
+    IMAGE_TYPES,
+    display_rgb,
+    normalized_box,
+    output_path,
+    parse_pages,
+    preview_image,
+    reviewed_pages,
+    rotation,
+    score_of,
+    searchable_coordinates,
+    threshold,
 )
 from api.core.ocr_runtime import load_local_ocr
 from api.core.ocr_table import checked_tables, export_tables, has_content, reconstruct_table
@@ -125,7 +135,7 @@ class OcrMixin:
                         box = line.get('box')
                         horizontal = 1
                         if box:
-                            xs, ys = zip(*box)
+                            xs, ys = zip(*box, strict=False)
                             horizontal = min(1, (max(xs) - min(xs)) / max(1, max(ys) - min(ys)))
                         score += len(line['text']) * score_of(line.get('score')) ** 2 * horizontal
                     if best is None or score > best[0]:

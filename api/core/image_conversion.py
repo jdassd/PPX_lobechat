@@ -7,7 +7,15 @@ from PIL import Image, UnidentifiedImageError, features
 
 from api.core.context import checkpoint
 from api.core.image_render import (
-    check_dimensions, gray8, has_alpha, icon_canvas, image_revision, number, opaque_rgb, read_image, rgb_color,
+    check_dimensions,
+    gray8,
+    has_alpha,
+    icon_canvas,
+    image_revision,
+    number,
+    opaque_rgb,
+    read_image,
+    rgb_color,
 )
 from api.core.outputs import generated_name, write_output
 
@@ -158,7 +166,7 @@ def convert_image(source: Path, output_dir: Path, target: str, *, options: dict 
             if image.mode in {'I', 'F'}:
                 raise ValueError('32 位整数或浮点图片需先指定灰度范围，请先转换为普通图片')
             if fmt in {'jpg', 'bmp'} and has_alpha(image):
-                color = '#%02X%02X%02X' % settings['background']
+                color = '#{:02X}{:02X}{:02X}'.format(*settings['background'])
                 warnings.append(f'{fmt.upper()} 不支持透明，已使用 {color} 背景合成。')
             dest = output_dir / generated_name(source.stem, '', '.' + fmt)
             if image.mode.startswith('I;16') and fmt != 'png':

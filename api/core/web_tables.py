@@ -89,7 +89,7 @@ def prepare_table(result, view=None, *, window=None):
             if not value.strip():
                 empty[i] += 1
         if window is None or window[0] <= total < window[1]:
-            output.append(dict(zip(labels, values)))
+            output.append(dict(zip(labels, values, strict=False)))
         total += 1
     return {
         'columns': labels, 'rows': output, 'sourceCount': len(source_rows), 'total': total,
@@ -179,12 +179,12 @@ def _write_word(target, rows, columns):
     table.style = 'Table Grid'
     header = table.rows[0]
     header._tr.get_or_add_trPr().append(OxmlElement('w:tblHeader'))
-    for cell, name in zip(header.cells, columns):
+    for cell, name in zip(header.cells, columns, strict=False):
         cell.paragraphs[0].add_run(_office_text(name)).bold = True
     for index, row in enumerate(rows):
         if index % 100 == 0:
             checkpoint()
-        for cell, name in zip(table.add_row().cells, columns):
+        for cell, name in zip(table.add_row().cells, columns, strict=False):
             cell.text = _office_text(str(row.get(name, '')))
     document.save(str(target))
 

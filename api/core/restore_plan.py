@@ -14,7 +14,6 @@ from pathlib import Path, PureWindowsPath
 
 from api.core.store import StateStore
 
-
 _LEGACY_FILES = {
     'tasks': Path('tasks/history.json'),
     'workflows': Path('workflows/workflows.json'),

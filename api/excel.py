@@ -22,7 +22,14 @@ from openpyxl.cell import WriteOnlyCell
 from openpyxl.utils.cell import get_column_letter
 
 from api.core.context import TaskCancelled, checkpoint, report_progress
-from api.core.excel_cells import close_stream, display_value, output_value, report_cell, row_number, validate_export_rows
+from api.core.excel_cells import (
+    close_stream,
+    display_value,
+    output_value,
+    report_cell,
+    row_number,
+    validate_export_rows,
+)
 from api.core.excel_compare import Sheet, compare_sheets
 from api.core.excel_options import header_row_number
 from api.core.excel_profile import profile_column, save_quality_report

@@ -26,8 +26,16 @@ from api.core.pdf_extract import export_word, extract_images, extract_text
 from api.core.pdf_pages import append_pages, output_stem, parse_page_spec, plan_parts, select_pages, size_limit
 from api.core.pdf_redaction import apply_redactions, check_redaction_source, redaction_plan, redaction_preview
 from api.core.pdf_render import (
-    SourceChangedError, add_page_numbers, add_watermark, check_source, checked_output,
-    compress_pdf, open_document, page_thumbnail, raster_pixmap, write_raster_pdf,
+    SourceChangedError,
+    add_page_numbers,
+    add_watermark,
+    check_source,
+    checked_output,
+    compress_pdf,
+    open_document,
+    page_thumbnail,
+    raster_pixmap,
+    write_raster_pdf,
 )
 from api.utils.caj import caj_to_pdf_bytes
 from api.utils.validators import ensure_output_directory
@@ -629,7 +637,7 @@ class PDF():
                     signature = check_source(source, None)
                     payload = caj_to_pdf_bytes(source.read_bytes())
                     try:
-                        final = checked_output(dest, source, signature, lambda path: path.write_bytes(payload))
+                        final = checked_output(dest, source, signature, lambda path, data=payload: path.write_bytes(data))
                     finally:
                         del payload
                     asset = output_asset(final)

@@ -120,7 +120,7 @@ def reviewed_pages(options, pages):
         raise ValueError('所选页与校对结果不一致，请重新识别')
     cutoff = threshold(options)
     reviewed = []
-    for page, index in zip(raw, pages):
+    for page, index in zip(raw, pages, strict=False):
         checkpoint()
         if not isinstance(page, dict) or page.get('page') != index + 1 or not isinstance(page.get('lines'), list):
             raise ValueError('校对结果缺少页面或文字行，请重新识别')

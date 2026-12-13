@@ -11,8 +11,16 @@ from PIL import Image, ImageOps
 
 from api.core.context import iter_progress
 from api.core.image_render import (
-    FIRST_FRAME, check_dimensions, icon_canvas, icon_size, image_profile, number,
-    output_name, png_data_url, read_image, rgb_color,
+    FIRST_FRAME,
+    check_dimensions,
+    icon_canvas,
+    icon_size,
+    image_profile,
+    number,
+    output_name,
+    png_data_url,
+    read_image,
+    rgb_color,
 )
 from api.core.outputs import generated_name
 

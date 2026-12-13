@@ -6,9 +6,9 @@ from __future__ import annotations
 import importlib.util
 import shutil
 
+from api.core.conversion_pages import missing_office_components
 from api.core.image_conversion import native_image_targets
 from api.core.ocr_runtime import local_ocr_status
-from api.core.conversion_pages import missing_office_components
 from api.core.office_pdf import office_pdf_inputs
 from api.core.office_runtime import find_libreoffice, office_components
 from api.core.video_runtime import find_video_program

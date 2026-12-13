@@ -41,7 +41,7 @@ def _verified_path(raw, file):
 
 def _reply(window, request_id, files, raw_paths):
     # A missing item must never shift a later file into a different slot.
-    paths = ([_verified_path(raw, file) for raw, file in zip(raw_paths, files)]
+    paths = ([_verified_path(raw, file) for raw, file in zip(raw_paths, files, strict=False)]
              if len(raw_paths) == len(files) else [])
     detail = json.dumps({'id': request_id, 'paths': paths}, ensure_ascii=True)
     try:

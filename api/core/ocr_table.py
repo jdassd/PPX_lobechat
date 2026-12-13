@@ -52,7 +52,7 @@ def _fragments(lines):
         text = '' if value is None else str(value).strip()
         if not points or not text:
             continue
-        xs, ys = zip(*points)
+        xs, ys = zip(*points, strict=False)
         x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
         if x1 <= x0 or y1 <= y0:
             continue
@@ -242,7 +242,7 @@ def _save_xlsx(target, tables, header):
             for index, row in enumerate(rows, 1):
                 checkpoint()
                 cells = [report_cell(sheet, value, header and index == 1) for value in row]
-                for cell, value in zip(cells, row):
+                for cell, value in zip(cells, row, strict=False):
                     if isinstance(value, str):
                         cell.number_format = '@'
                 mark_review_cells(cells, pending.get(index, ()), header and index == 1)
@@ -280,7 +280,7 @@ def export_tables(source, options, tables, output_format):
                     for row in item['rows']:
                         checkpoint()
                         values = [_csv_value(value) for value in row] if options.get('safeCsv', True) else row
-                        protected += sum(left != right for left, right in zip(values, row))
+                        protected += sum(left != right for left, right in zip(values, row, strict=False))
                         writer.writerow(values)
             outputs.append(str(final))
     if output_format in {'xlsx', 'all'}:

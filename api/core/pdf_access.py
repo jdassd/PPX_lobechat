@@ -6,7 +6,6 @@ from threading import RLock
 
 import fitz
 
-
 # PyMuPDF shares native state across documents. pywebview can dispatch previews
 # on different threads, including previews requested through different tools.
 # A Word page comparison needs two documents open on the same thread.

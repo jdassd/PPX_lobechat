@@ -20,7 +20,14 @@ from api.core.image_layout import concat_images
 from api.core.image_pdf import images_to_pdf
 from api.core.image_rename import rename_images, undo_images
 from api.core.image_render import (
-    FIRST_FRAME, check_dimensions, frame_note, icon_size, image_profile, number, png_data_url, read_image,
+    FIRST_FRAME,
+    check_dimensions,
+    frame_note,
+    icon_size,
+    image_profile,
+    number,
+    png_data_url,
+    read_image,
 )
 from api.core.outputs import generated_name, write_output
 from api.utils import (

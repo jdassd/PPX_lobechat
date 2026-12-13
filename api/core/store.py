@@ -145,7 +145,7 @@ class StateStore:
             connection.execute('BEGIN')
             output = {}
             indexed = collection + ':index'
-            for identity, summary, raw in connection.execute(
+            for _identity, summary, raw in connection.execute(
                     'SELECT r.id, i.payload, CASE WHEN i.id IS NULL THEN r.payload END '
                     'FROM state_records r LEFT JOIN state_records i '
                     'ON i.namespace=r.namespace AND i.collection=? AND i.id=r.id '

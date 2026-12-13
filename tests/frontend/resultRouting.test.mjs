@@ -87,9 +87,9 @@ test('single-table Excel receivers accept OOXML and leave CSV or legacy XLS to c
   }
 })
 
-test('image-to-PDF matches its converter instead of general image support', () => {
+test('image-to-PDF accepts external converter formats and native JP2 paper layout', () => {
   assert.equal(planResultHandoff([asset('/tmp/a.heic'), asset('/tmp/b.cr3')], 'conversion/images-pdf').acceptedCount, 2)
-  assert.equal(planResultHandoff([asset('/tmp/a.jp2')], 'conversion/images-pdf').acceptedCount, 0)
+  assert.equal(planResultHandoff([asset('/tmp/a.jp2')], 'conversion/images-pdf').acceptedCount, 1)
   assert.equal(planResultHandoff([asset('/tmp/a.jp2')], 'image/compress').acceptedCount, 1)
 })
 

@@ -10,8 +10,16 @@ from string import Formatter
 
 from api.core.context import TaskCancelled, checkpoint, iter_progress, publish_output, record_inputs, record_item
 from api.core.file_batch import (
-    BatchVersions, PlanRow, TargetNames, check_child, checked_copy, checked_source, file_version, plan_moment,
-    published_version, reviewed_positions,
+    BatchVersions,
+    PlanRow,
+    TargetNames,
+    check_child,
+    checked_copy,
+    checked_source,
+    file_version,
+    plan_moment,
+    published_version,
+    reviewed_positions,
 )
 from api.core.file_history import MappingJournal, edit_history
 from api.core.file_rename import validate_leaf

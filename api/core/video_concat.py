@@ -6,8 +6,18 @@ from fractions import Fraction
 from math import floor
 
 from api.core.video_media import (
-    duration_of, fit_size, frame_rate, integer, main_video, media_scratch, profile_summary, rotation_of,
-    screen_size, select_audio, stream_duration, stream_offset,
+    duration_of,
+    fit_size,
+    frame_rate,
+    integer,
+    main_video,
+    media_scratch,
+    profile_summary,
+    rotation_of,
+    screen_size,
+    select_audio,
+    stream_duration,
+    stream_offset,
 )
 
 _SAMPLE_RATE = 48000

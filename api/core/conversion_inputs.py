@@ -92,7 +92,7 @@ def pin_conversion_retry(args, manifest, rows):
     if (not isinstance(expected, list) or not all(isinstance(key, str) and key for key in expected)
             or order != [os.path.normcase(key) for key in expected]):
         raise ValueError('转换输入的实际路径或顺序与原清单不同，请核对目录链接并重新选择剩余文件')
-    results = {os.path.normcase(name): row for name, row in zip(recorded, rows) if isinstance(name, str)}
+    results = {os.path.normcase(name): row for name, row in zip(recorded, rows, strict=False) if isinstance(name, str)}
     if len(results) != len(rows) or not results.keys() <= set(order):
         raise ValueError('旧转换记录中的文件与输入清单无法一一对应，请核对已生成的文件')
 

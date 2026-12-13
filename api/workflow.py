@@ -23,11 +23,24 @@ from api.core.worker import ISOLATED_PREFIXES, run_in_worker
 from api.core.workflow_bindings import BINDING, validate_step_dependencies, walk_bindings
 from api.core.workflow_bindings import resolve as _resolve
 from api.core.workflow_resume import (
-    CHECK_BEFORE_REPLAY, DependentBatch, ResumeBatch, directory_signature, files_producer, interrupted_result,
-    outputs_missing, publish_step_rows, relative_workdir, replay_issue, saved_result,
+    CHECK_BEFORE_REPLAY,
+    DependentBatch,
+    ResumeBatch,
+    directory_signature,
+    files_producer,
+    interrupted_result,
+    outputs_missing,
+    publish_step_rows,
+    relative_workdir,
+    replay_issue,
+    saved_result,
 )
 from api.core.workflow_triggers import (
-    matches_file, schedule_definition, trigger_inputs, trigger_preflight_inputs, watch_definition,
+    matches_file,
+    schedule_definition,
+    trigger_inputs,
+    trigger_preflight_inputs,
+    watch_definition,
 )
 from api.operations import QUERY_METHODS, validate_operation_args
 from api.utils.error_handler import api_error, api_success
@@ -1239,7 +1252,7 @@ class WorkflowMixin:
                     return api_error('无法核对旧步骤的结果文件，请重新运行工作流')
                 if outputs_missing(prior['result']):
                     if step['method'] not in QUERY_METHODS:
-                        return api_error('先前的结果文件已变化、移动或删除，请重新运行工作流')
+                        return api_error('先前的结果文件内容已变化，或文件已移动或删除，请重新运行工作流')
                     prior['status'] = 'refresh'
                 if prior['status'] != 'success':
                     rerun_ids.add(step['id'])
