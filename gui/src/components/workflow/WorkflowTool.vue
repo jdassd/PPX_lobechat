@@ -774,8 +774,8 @@ onActivated(() => {
                   <span class="action-spacer" />
                   <el-button :loading="checking" @click="checkConfiguration">检查配置</el-button>
                   <el-button v-if="editor.id" @click="duplicateWorkflow">另存为副本</el-button>
-                  <el-button :loading="saving" :disabled="!activeCount" @click="saveWorkflow">保存</el-button>
-                  <el-button type="primary" :loading="running" :disabled="!editor.enabled || !activeCount" @click="runWorkflow">立即运行</el-button>
+                  <el-button :loading="saving" :disabled="editorBusy || !activeCount" @click="saveWorkflow">保存</el-button>
+                  <el-button type="primary" :loading="running" :disabled="editorBusy || !editor.enabled || !activeCount" @click="runWorkflow">立即运行</el-button>
                 </div>
                 <div v-if="preflightReport" class="preflight-report" aria-live="polite" data-testid="preflight-report">
                   <strong>{{ preflightReport.valid ? '配置检查通过' : '配置尚未通过，请修正以下问题' }}</strong>
