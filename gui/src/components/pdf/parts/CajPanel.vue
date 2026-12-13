@@ -1,27 +1,39 @@
 <script setup>
-import { computed, inject, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, shallowRef, watch } from 'vue'
 import { ElMessage } from 'element-plus'
+import ResultActions from '@/components/shared/ResultActions.vue'
 import { mergeFileQueue, useDraft } from '../../../utils/workspace'
 
 const { callApiDetailed, openPath, pickCaj, pickDir } = inject('pdfApi')
 const shared = inject('pdfShared')
 
-const form = useDraft('pdf/parts/CajPanel/form', {
-  files: [],
-  outputDir: '',
-  items: [],
-  output: ''
-})
-
-const readyCount = computed(() => form.files.length)
-
-watch(
-  () => form.files.map((file) => file.path).join('\0'),
-  () => {
-    form.items = []
-    form.output = ''
+const form = useDraft('pdf/parts/CajPanel/form', { files: [], outputDir: '' })
+const result = shallowRef(null)
+const items = computed(() => {
+  const data = result.value
+  if (data?.items?.length) return data.items
+  if (data?.itemResults?.length) {
+    return data.itemResults.map((item) => ({
+      source: item.input,
+      output: item.outputs?.[0]?.path,
+      status: item.status === 'success' ? 'success' : 'error',
+      error: item.message
+    }))
   }
-)
+  return (data?.files || []).map((output) => ({ source: '', output, status: 'success' }))
+})
+const readyCount = computed(() => form.files.length)
+const failedFiles = computed(() => {
+  const failed = new Set(items.value.filter((item) => item.status === 'error' && item.source).map((item) => item.source))
+  return form.files.filter((file) => failed.has(file.path))
+})
+let revision = 0
+const resetResult = () => {
+  revision++
+  result.value = null
+}
+watch(() => [form.outputDir, ...form.files.map((file) => file.path)], resetResult, { flush: 'sync' })
+onBeforeUnmount(resetResult)
 
 const selectFiles = async () => {
   const picked = await pickCaj('pdf/caj')
@@ -48,13 +60,14 @@ const selectDir = async () => {
 }
 
 const run = async () => {
+  if (shared.loading) return
   if (!form.files.length) {
     ElMessage.warning('请先选择 CAJ 文件')
     return
   }
-  form.items = []
-  form.output = ''
-  const result = await callApiDetailed(
+  resetResult()
+  const current = revision
+  const response = await callApiDetailed(
     'pdf_caj_to_pdf',
     {
       files: form.files.map((file) => file.path || String(file)),
@@ -62,17 +75,7 @@ const run = async () => {
     },
     form.files
   )
-  if (!result) return
-  const payload = result.data && typeof result.data === 'object' ? result.data : {}
-  form.items = Array.isArray(payload.items) ? payload.items : []
-  form.output = payload.output || ''
-  if (result.ok && !payload.items?.length && Array.isArray(payload.files)) {
-    form.items = payload.files.map((path, index) => ({
-      source: form.files[index]?.path || '',
-      output: path,
-      status: 'success'
-    }))
-  }
+  if (current === revision && response?.data) result.value = response.data
 }
 
 const statusLabel = (item) => (item.status === 'success' ? '已完成' : '失败')
@@ -148,16 +151,19 @@ const outputName = (item) => item.output?.split(/[\\/]/).pop() || ''
       <el-button type="primary" size="large" :disabled="!readyCount" :loading="shared.loading" @click="run">开始转换</el-button>
     </footer>
 
-    <section v-if="form.items.length" class="result-section" aria-live="polite">
+    <section v-if="items.length || result?.outputAssets?.length" class="result-section" aria-live="polite">
       <div class="section-head result-heading">
         <div class="section-index">03</div>
         <div class="section-title">
           <b>转换结果</b>
-          <small>{{ form.items.filter((item) => item.status === 'success').length }} 项成功，{{ form.items.filter((item) => item.status !== 'success').length }} 项失败</small>
+          <small v-if="result?.code !== 0 && result?.msg">{{ result.msg }}</small>
+          <small v-else>{{ items.filter((item) => item.status === 'success').length }} 项成功，{{ items.filter((item) => item.status !== 'success').length }} 项失败</small>
         </div>
-        <el-button v-if="form.output" text type="primary" @click="openPath(form.output)">打开输出目录</el-button>
+        <el-button v-if="failedFiles.length && failedFiles.length < readyCount" :disabled="shared.loading" text type="primary" @click="form.files = failedFiles">仅保留失败输入</el-button>
+        <el-button v-if="result?.output && result.code === 0" text type="primary" @click="openPath(result.output)">打开输出目录</el-button>
+        <ResultActions v-if="result?.outputAssets?.length" :assets="result.outputAssets" />
       </div>
-      <article v-for="(item, index) in form.items" :key="item.source || index" class="result-row">
+      <article v-for="(item, index) in items" :key="item.source || index" class="result-row">
         <span class="result-status" :class="item.status === 'success' ? 'is-success' : 'is-error'">{{ statusLabel(item) }}</span>
         <div class="result-copy">
           <b>{{ sourceName(item) }}</b>
@@ -368,6 +374,7 @@ const outputName = (item) => item.output?.split(/[\\/]/).pop() || ''
   background: var(--ppx-bg-surface);
 }
 .result-heading {
+  flex-wrap: wrap;
   margin: 0;
   padding: 14px 0;
 }

@@ -36,96 +36,10 @@
 import { beginApiTask, isTaskMethod, settleApiTask, observeTask, hydrateBackendTasks } from './taskCenter'
 import { consumeIncomingFiles } from './workspace'
 import { getInputOrigins } from './inputOrigins.mjs'
+import { allowsMultipleFiles } from './resultRouting.mjs'
 
-// 轮询兜底间隔（毫秒）与默认超时（毫秒）
-const POLL_INTERVAL = 50
-const DEFAULT_TIMEOUT = 15000
-/**
- * 当前是否处于 pywebview 桌面环境。
- * @returns {boolean}
- */
-export function isPyEnv() {
-  return typeof window !== 'undefined' && !!window.pywebview
-}
-
-/**
- * window.pywebview.api 是否已就绪（同步判断，不等待）。
- * @returns {boolean}
- */
-export function hasPyApi() {
-  return typeof window !== 'undefined' && !!(window.pywebview && window.pywebview.api)
-}
-
-/**
- * 等待 window.pywebview.api 就绪。
- * 策略：若已就绪立即 resolve；否则同时监听 `pywebviewready` 事件 + 轮询兜底 + 超时保护。
- *
- * @param {number} [timeout=DEFAULT_TIMEOUT] 超时时间（毫秒）
- * @returns {Promise<true>} 就绪时 resolve(true)；非桌面环境或超时则 reject(Error)
- */
-export function whenPyReady(timeout = DEFAULT_TIMEOUT) {
-  // 已就绪：直接返回
-  if (hasPyApi()) {
-    return Promise.resolve(true)
-  }
-
-  // 非浏览器/非桌面环境：无法就绪
-  if (typeof window === 'undefined') {
-    return Promise.reject(new Error('当前不在桌面客户端环境中'))
-  }
-
-  return new Promise((resolve, reject) => {
-    let settled = false
-    let timer = null
-    let poller = null
-
-    const cleanup = () => {
-      window.removeEventListener('pywebviewready', onReady)
-      if (timer) clearTimeout(timer)
-      if (poller) clearInterval(poller)
-    }
-
-    const done = () => {
-      if (settled) return
-      settled = true
-      cleanup()
-      resolve(true)
-    }
-
-    const fail = (message) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      reject(new Error(message))
-    }
-
-    const onReady = () => {
-      // pywebviewready 触发后 api 仍可能稍晚注入，做一次确认
-      if (hasPyApi()) {
-        done()
-      }
-    }
-
-    // 监听就绪事件
-    window.addEventListener('pywebviewready', onReady)
-
-    // 轮询兜底（事件可能在监听前已触发）
-    poller = setInterval(() => {
-      if (hasPyApi()) done()
-    }, POLL_INTERVAL)
-
-    // 超时保护
-    timer = setTimeout(() => {
-      if (hasPyApi()) {
-        done()
-      } else if (isPyEnv()) {
-        fail('桌面客户端 API 初始化超时')
-      } else {
-        fail('当前不在桌面客户端环境中，该功能仅在桌面客户端可用')
-      }
-    }, timeout)
-  })
-}
+import { whenPyReady } from './desktopBridge'
+export { hasPyApi, isPyEnv, whenPyReady } from './desktopBridge'
 
 /**
  * 将后端原始返回归一化为 { ok, message, data }。
@@ -164,7 +78,12 @@ export async function callTaskApi(method, options, inputAssets = []) {
   return invokeApi(method, [options], getInputOrigins(inputAssets))
 }
 
-async function invokeApi(method, args, inputOrigins = []) {
+/** Give a long-running tool its own queue id for cancellation, even while waiting. */
+export function callObservedTaskApi(method, options, onSubmitted) {
+  return invokeApi(method, [options], [], onSubmitted)
+}
+
+async function invokeApi(method, args, inputOrigins = [], onSubmitted) {
   let taskId = null
   try {
     await whenPyReady()
@@ -178,13 +97,20 @@ async function invokeApi(method, args, inputOrigins = []) {
       const submitted = normalizeResult(await api.task_submit({ method, args, inputOrigins }))
       if (!submitted.ok) return submitted
       taskId = submitted.data.taskId
-      beginApiTask(method, args, taskId)
+      onSubmitted?.(taskId)
+      if (submitted.data.task) hydrateBackendTasks([submitted.data.task])
+      else beginApiTask(method, args, taskId)
       const task = await observeTask(taskId)
-      hydrateBackendTasks([task])
+      // Direct tool results and the task centre must carry the same confirmed
+      // origin. Enrich a shallow copy, never the observer's stored snapshot.
+      const data = task.result && typeof task.result === 'object' ? { ...task.result, taskId } : { code: -1, msg: task.message || '任务未返回结果', taskId }
+      const outputs = data.outputAssets?.length ? data.outputAssets : task.outputs
+      if (Array.isArray(outputs)) data.outputAssets = outputs.map((asset) => (typeof asset === 'string' ? { path: asset, kind: 'file', sourceTaskId: taskId } : { ...asset, sourceTaskId: taskId }))
+      if (method === 'format_center_convert' && !data.itemResults?.length && task.itemResults?.length) data.itemResults = task.itemResults
       if (task.status === 'canceled' || task.status === 'interrupted') {
-        return { ok: false, message: task.message || '任务已取消', data: task.result }
+        return { ok: false, message: task.message || '任务已取消', data }
       }
-      return normalizeResult(task.result)
+      return normalizeResult(data)
     }
     taskId = previewOnly ? null : beginApiTask(method, args)
     // 未进入队列的方法仍按原调用方式同步执行。
@@ -219,8 +145,8 @@ export async function callApiRaw(method, ...args) {
  * Primary file inputs opt in to a result handoff.  Auxiliary dialogs must keep
  * using callApiRaw so watermark/source/output pickers never consume a handoff.
  */
-export async function selectInputFiles(routeId, ...fileDialogArgs) {
+export async function selectInputFiles(routeId, fileTypes, directory = '') {
   const incoming = consumeIncomingFiles(routeId)
   if (incoming.length) return incoming
-  return callApiRaw('system_pyCreateFileDialog', ...fileDialogArgs)
+  return callApiRaw('system_pyCreateFileDialog', fileTypes, directory, allowsMultipleFiles(routeId))
 }

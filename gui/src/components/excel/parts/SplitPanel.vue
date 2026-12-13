@@ -1,67 +1,35 @@
 <script setup>
-import { computed, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useDraft } from '../../../utils/workspace'
 import ResultTable from '@/components/shared/ResultTable.vue'
+import ResultActions from '@/components/shared/ResultActions.vue'
 import { callApiRaw, selectInputFiles } from '@/utils/pyapi'
 import { useExcelRequest } from '../useExcelRequest'
+import { useSheetHeader } from '../useSheetHeader'
 
 const props = defineProps({ rules: { type: Object, required: true } })
 const excelFilter = ['Excel 文件 (*.xlsx;*.xlsm;*.xltx;*.xltm)']
-const form = useDraft('excel/parts/SplitPanel/form', { file: null, sheet: '', sheets: [], schema: [], schemaText: '', delimiter: '|', column: '', minRows: 1, limit: 0, emptyLabel: '未分类', outputDir: '', groups: [], files: [] })
+const form = useDraft('excel/parts/SplitPanel/form', { file: null, sheet: '', column: '', minRows: 1, limit: 0, emptyLabel: '未分类', splitTarget: 'workbooks', outputDir: '', result: null })
 const { loading, error, request, safely } = useExcelRequest()
-const resultRows = computed(() => form.groups.map((item, index) => ({ ...item, file: form.files[index] || '' })))
+const page = ref(1)
+const resultRows = computed(() => {
+  const result = form.result
+  if (!result) return []
+  const start = (page.value - 1) * 50
+  return result.groups.slice(start, start + 50).map((item, index) => ({ ...item, file: result.dryRun || form.splitTarget === 'sheets' ? item.name : result.files[index + start] }))
+})
 let version = 0
 let pickSequence = 0
-let settingSheet = false
-const readingRules = () => ({ headerRow: props.rules.headerRow, formulaPolicy: props.rules.formulaPolicy, trimText: false, deduplicateColumns: [] })
 const invalidate = () => {
   version += 1
-  Object.assign(form, { schema: [], schemaText: '', column: '', groups: [], files: [] })
+  form.result = null
   error.value = ''
 }
-const loadPreview = async () => {
-  if (!form.file) return
-  invalidate()
-  const revision = ++version
-  const result = await request('excel_preview', { filePath: form.file.path, sheetName: form.sheet, ...readingRules() }, () => revision === version)
-  if (!result) return
-  settingSheet = true
-  form.sheet = result.sheet || form.sheet
-  settingSheet = false
-  Object.assign(form, { sheets: result.sheets || [], schema: result.schema || [], schemaText: result.schemaText || '', delimiter: result.delimiter || '|' })
-  if (!form.schema.includes(form.column)) form.column = form.schema[0] || ''
-}
-watch(
-  () => form.file,
-  () => {
-    invalidate()
-    settingSheet = true
-    form.sheet = ''
-    settingSheet = false
-    form.sheets = []
-    if (form.file) loadPreview()
-  },
-  { flush: 'sync' }
-)
-watch(
-  () => [form.sheet, props.rules.headerRow, props.rules.formulaPolicy],
-  () => {
-    if (settingSheet) return
-    invalidate()
-    if (form.file) loadPreview()
-  },
-  { flush: 'sync' }
-)
-watch(
-  () => [form.column, form.minRows, form.limit, form.emptyLabel],
-  () => {
-    version += 1
-    form.groups = []
-    form.files = []
-  },
-  { flush: 'sync' }
-)
+const { sheet, ready, loadPreview } = useSheetHeader(() => ({ file: form.file, sheetName: form.sheet, headerRow: props.rules.headerRow }), invalidate)
+const missing = computed(() => ready.value && !!form.column && !sheet.schema.includes(form.column))
+const canSplit = computed(() => ready.value && !!form.column && !missing.value)
+watch(() => [props.rules.formulaPolicy, form.column, form.minRows, form.limit, form.emptyLabel, form.splitTarget, form.outputDir], invalidate, { flush: 'sync' })
 const selectFile = async () => {
   const sequence = ++pickSequence
   const picked = await safely(() => selectInputFiles('excel/split', excelFilter))
@@ -75,57 +43,98 @@ const clear = () => {
   pickSequence += 1
   form.file = null
 }
-const run = async () => {
-  if (!form.file || !form.column) return ElMessage.warning('请选择 Excel 文件和拆分列')
+const run = async (previewOnly) => {
+  if (!canSplit.value) return ElMessage.warning('请选择 Excel 文件和有效的拆分列')
   const revision = ++version
-  form.groups = []
-  form.files = []
-  const result = await request('excel_split_by_column', { filePath: form.file.path, sheetName: form.sheet, schemaText: form.schemaText, delimiter: form.delimiter, column: form.column, minRows: form.minRows, limit: form.limit, emptyLabel: form.emptyLabel, outputDir: form.outputDir, ...readingRules() }, () => revision === version, [form.file])
+  form.result = null
+  page.value = 1
+  const payload = {
+    filePath: form.file.path,
+    sheetName: sheet.activeSheet,
+    headerSignature: sheet.headerSignature,
+    headerRow: props.rules.headerRow,
+    formulaPolicy: props.rules.formulaPolicy,
+    column: form.column,
+    minRows: form.minRows,
+    limit: form.limit,
+    emptyLabel: form.emptyLabel,
+    splitTarget: form.splitTarget,
+    outputDir: form.outputDir
+  }
+  const result = await request(previewOnly ? 'excel_split_by_column_preview' : 'excel_split_by_column', payload, () => revision === version, previewOnly ? null : [form.file])
   if (result) {
-    form.groups = result.groups || []
-    form.files = result.files || []
-    form.outputDir = result.outputDir || form.outputDir
-    ElMessage.success(result.msg || '拆分完成')
+    form.result = result
+    if (!previewOnly) ElMessage.success(result.msg || '拆分完成')
   }
 }
-const openOutput = () => form.outputDir && safely(() => callApiRaw('system_pyOpenFile', form.outputDir))
+const openOutput = () => form.result?.outputDir && safely(() => callApiRaw('system_pyOpenFile', form.result.outputDir))
 </script>
 
 <template>
   <section class="panel">
     <header>
       <h4>按列拆分工作簿</h4>
-      <p>根据指定字段分组，将每组导出为独立 Excel 文件；拆分使用上方表头与公式规则。</p>
+      <p>按列值分组，按行数从多到少导出。可以生成多个文件，也可以将各组写入同一工作簿。</p>
     </header>
     <div class="split-input"><el-button @click="selectFile">选择 / 接收 Excel</el-button><el-button v-if="form.file" text type="danger" @click="clear">移除主文件</el-button></div>
     <p v-if="form.file" class="input-path">{{ form.file.path }}</p>
-    <el-alert v-if="error" :title="error" type="error" show-icon :closable="false" />
+    <el-alert v-if="sheet.error || error" :title="sheet.error || error" type="error" show-icon :closable="false" />
+    <el-alert v-if="missing" type="warning" :title="'当前表头没有拆分列“' + form.column + '”，请重新选择。'" :closable="false" />
     <el-form :model="form" label-width="110px" class="form-block">
-      <el-form-item v-if="form.sheets.length" label="工作表"
-        ><el-select v-model="form.sheet" style="width: 240px"><el-option v-for="sheet in form.sheets" :key="sheet" :label="sheet" :value="sheet" /></el-select
-      ></el-form-item>
+      <el-form-item v-if="form.sheet || sheet.sheets.length" label="工作表">
+        <el-select :model-value="form.sheet" clearable filterable style="width: 240px" :placeholder="sheet.activeSheet ? '默认 · ' + sheet.activeSheet : '默认工作表'" @update:model-value="form.sheet = $event || ''">
+          <el-option v-for="name in sheet.sheets" :key="name" :label="name" :value="name" />
+        </el-select>
+      </el-form-item>
       <el-form-item label="拆分列"
-        ><el-select v-model="form.column" filterable style="width: 240px"><el-option v-for="field in form.schema" :key="field" :label="field" :value="field" /></el-select
+        ><el-select v-model="form.column" filterable :disabled="!ready" placeholder="选择用于分组的列" style="width: 240px"><el-option v-for="field in sheet.schema" :key="field" :label="field" :value="field" /></el-select
       ></el-form-item>
-      <el-form-item label="最少行数"><el-input-number v-model="form.minRows" :min="1" /></el-form-item>
-      <el-form-item label="最多分组"><el-input-number v-model="form.limit" :min="0" /><span class="hint">0 表示不限</span></el-form-item>
+      <el-form-item label="拆分到">
+        <el-radio-group v-model="form.splitTarget">
+          <el-radio-button value="workbooks">多个工作簿</el-radio-button>
+          <el-radio-button value="sheets">同一工作簿的多个工作表</el-radio-button>
+        </el-radio-group>
+      </el-form-item>
+      <el-form-item label="最少行数"><el-input-number :model-value="form.minRows" :min="1" :precision="0" @update:model-value="form.minRows = $event || 1" /></el-form-item>
+      <el-form-item label="最多分组"><el-input-number :model-value="form.limit" :min="0" :precision="0" @update:model-value="form.limit = $event ?? 0" /><span class="hint">0 表示不限</span></el-form-item>
       <el-form-item label="空值分组"><el-input v-model="form.emptyLabel" style="width: 240px" /></el-form-item>
       <el-form-item label="输出目录"
         ><div class="field-row"><el-input v-model="form.outputDir" readonly placeholder="自动创建" /><el-button @click="selectDir">选择</el-button></div></el-form-item
       >
-      <el-form-item><el-button type="primary" :disabled="!form.file || !form.column" :loading="loading" @click="run">开始拆分</el-button><el-button v-if="form.file" :loading="loading" @click="loadPreview">重新读取工作表</el-button></el-form-item>
+      <el-form-item>
+        <el-button :disabled="!canSplit" :loading="loading" @click="run(true)">预览拆分</el-button>
+        <el-button type="primary" :disabled="!canSplit" :loading="loading" @click="run(false)">开始拆分</el-button>
+        <el-button v-if="form.file" :loading="sheet.reading" @click="loadPreview">重新读取工作表</el-button>
+      </el-form-item>
     </el-form>
-    <ResultTable
-      title="拆分结果"
-      :items="resultRows"
-      :columns="[
-        { prop: 'label', label: '分组' },
-        { prop: 'rows', label: '行数', width: 90 },
-        { prop: 'file', label: '文件' }
-      ]"
-    >
-      <template #actions><el-button v-if="form.files.length" text type="primary" @click="openOutput">打开目录</el-button></template>
-    </ResultTable>
+    <template v-if="form.result?.summary">
+      <p>共 {{ form.result.summary.sourceRows }} 行，{{ form.result.summary.groupCount }} 组。{{ form.result.dryRun ? '预计' : '已' }}导出 {{ form.result.summary.outputGroups }} 组、{{ form.result.summary.outputRows }} 行，共 {{ form.result.summary.outputFiles }} 份工作簿。</p>
+      <p v-if="form.result.dryRun" class="hint">预览未写入文件。最多显示前 100 组，实际文件名会避让同名文件。</p>
+      <el-collapse v-if="form.result.summary.skippedGroups">
+        <el-collapse-item :title="'跳过 ' + form.result.summary.skippedGroups + ' 组，共 ' + form.result.summary.skippedRows + ' 行（最多显示 100 组）'">
+          <el-table :data="form.result.skipped" size="small" max-height="240">
+            <el-table-column prop="label" label="分组" show-overflow-tooltip />
+            <el-table-column prop="rows" label="行数" width="90" />
+            <el-table-column prop="reason" label="跳过原因" />
+          </el-table>
+        </el-collapse-item>
+      </el-collapse>
+      <ResultTable
+        :title="form.result.dryRun ? '拆分预览' : '拆分结果'"
+        :items="resultRows"
+        :columns="[
+          { prop: 'label', label: '分组' },
+          { prop: 'rows', label: '行数', width: 90 },
+          { prop: 'file', label: form.splitTarget === 'sheets' ? '工作表' : form.result.dryRun ? '预计文件名' : '文件' }
+        ]"
+      >
+        <template #actions>
+          <el-button v-if="form.result.outputDir" text type="primary" @click="openOutput">打开目录</el-button>
+          <ResultActions :assets="form.result.outputAssets || []" />
+        </template>
+      </ResultTable>
+      <el-pagination v-if="form.result.groups.length > 50" v-model:current-page="page" :page-size="50" :total="form.result.groups.length" layout="prev, pager, next, total" />
+    </template>
   </section>
 </template>
 

@@ -1,14 +1,15 @@
 <script setup>
-import VideoInspection from '../../shared/VideoInspection.vue'
-import { useDraft } from '../../../utils/workspace'
-import { ref } from 'vue'
-import { ElMessage } from 'element-plus'
-import { callTaskApi, callApiRaw, hasPyApi, selectInputFiles } from '@/utils/pyapi'
+import { computed, shallowRef } from 'vue'
 
-const videoFilter = ['视频文件 (*.mp4;*.mov;*.avi;*.mkv;*.webm)']
+import VideoInspection from '@/components/shared/VideoInspection.vue'
+import { callTaskApi, selectInputFiles } from '@/utils/pyapi'
+import { useDraft } from '@/utils/workspace'
+import { asSize, pickVideo, useVideoOperation, videoFilter, videoPath } from '../videoMedia'
+import VideoDestination from './VideoDestination.vue'
+import VideoResult from './VideoResult.vue'
 
-const loading = ref(false)
-
+defineProps({ active: { type: Boolean, default: true } })
+const info = shallowRef(null)
 const form = useDraft('video/parts/CompressPanel/form', {
   file: null,
   mode: 'preset',
@@ -16,144 +17,135 @@ const form = useDraft('video/parts/CompressPanel/form', {
   targetSizeMB: 20,
   preset: 'balanced',
   ffPreset: 'medium',
+  maxHeight: 0,
+  mute: false,
+  audioBitrateKbps: 128,
   outputDir: '',
-  result: ''
+  outputName: ''
 })
 
-const ensurePyReady = () => {
-  if (!hasPyApi()) {
-    ElMessage.warning('该功能需在桌面客户端中使用')
-    return false
+const { loading, result, run } = useVideoOperation(form)
+const selectVideo = () => pickVideo(form, () => selectInputFiles('video/compress', videoFilter))
+const audioKbps = computed(() => (!form.mute && info.value?.summary?.audioTracks ? form.audioBitrateKbps : 0))
+const plan = computed(() => {
+  const media = info.value?.summary
+  if (!media) return {}
+  if (!media.width) return { error: '当前文件没有视频画面' }
+  if (!form.mute && media.audioTracks && !audioKbps.value) return { error: '请设置音频码率' }
+  if (form.mode === 'preset') return { message: '固定质量编码，成片体积取决于画面复杂度。' }
+  if (form.mode === 'bitrate') {
+    const parsed = String(form.bitrate)
+      .trim()
+      .match(/^([0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*([kmg]?)(?:b(?:it)?(?:ps|\/s)?)?$/i)
+    const bps = parsed && Number(parsed[1]) * { '': 1, k: 1e3, m: 1e6, g: 1e9 }[parsed[2].toLowerCase()]
+    if (!bps || bps < 1000 || bps > 2e9) return { error: '请输入有效码率，例如 1500k 或 2.5M' }
+    if (!media.duration) return { message: '时长未知，暂时无法估算体积。' }
+    const estimate = ((bps + audioKbps.value * 1000) * media.duration) / 8
+    return { message: '音视频数据预计约 ' + asSize(estimate) + '，不含封装开销。' }
   }
-  return true
-}
-
-const selectVideo = async () => {
-  if (!ensurePyReady()) return
-  const result = await selectInputFiles('video/compress', videoFilter)
-  if (result?.length) {
-    form.file = result[0]
+  if (!media.duration) return { error: '无法读取原片时长，请改用预设或码率模式' }
+  if (!form.targetSizeMB) return { error: '请输入正数目标体积' }
+  // Match the backend's decimal MB budget and 2% container allowance.
+  const bps = Math.floor((form.targetSizeMB * 8e6 * 0.98) / media.duration) - audioKbps.value * 1000
+  if (bps < 64000) {
+    const minimum = Math.ceil((((64 + audioKbps.value) * media.duration) / (8000 * 0.98)) * 100) / 100
+    return { error: '目标过小，请提高至至少 ' + minimum + ' MB 或降低音频码率' }
   }
-}
-
-const selectDir = async () => {
-  if (!ensurePyReady()) return
-  const dir = await callApiRaw('system_pySelectDirDialog', form.outputDir)
-  if (dir) {
-    form.outputDir = dir
+  if (bps > 2e9) return { error: '按原片时长计算的码率过高，请减小目标体积' }
+  return {
+    message: '视频约 ' + Math.round(bps / 1000) + ' kb/s，' + (audioKbps.value ? '音频 ' + audioKbps.value + ' kb/s' : '无音轨') + '。预留 2% 封装空间，先分析再编码。实际体积可能偏离目标。'
   }
-}
+})
 
-const openFile = (file) => {
-  if (!ensurePyReady() || !file) return
-  callApiRaw('system_pyOpenFile', file)
-}
-
-const runCompress = async () => {
-  if (!ensurePyReady()) return
-  if (!form.file) {
-    ElMessage.warning('请先选择视频文件')
-    return
-  }
-  loading.value = true
-  try {
-    const {
-      ok,
-      data: res,
-      message
-    } = await callTaskApi(
+function compress() {
+  if (!form.file || !info.value || plan.value.error) return
+  run(() =>
+    callTaskApi(
       'video_compress',
       {
-        filePath: form.file.path,
+        filePath: videoPath(form.file),
         mode: form.mode,
         bitrate: form.bitrate,
         targetSizeMB: form.targetSizeMB,
         preset: form.preset,
         ffPreset: form.ffPreset,
-        outputDir: form.outputDir
+        maxHeight: form.maxHeight,
+        mute: form.mute,
+        audioBitrateKbps: form.audioBitrateKbps,
+        outputDir: form.outputDir,
+        outputName: form.outputName
       },
       [form.file]
     )
-    if (ok) {
-      form.result = res.file || ''
-      ElMessage.success(message || '压缩完成')
-    } else {
-      ElMessage.error(message || '压缩失败')
-    }
-  } catch (error) {
-    ElMessage.error(error?.message || '压缩失败')
-  } finally {
-    loading.value = false
-  }
+  )
 }
 </script>
 
 <template>
   <section class="panel">
     <header>
-      <h4>压缩模式</h4>
-      <p>按码率、目标大小或预设压缩</p>
+      <h4>压缩视频</h4>
+      <p>导出 H.264 视频和默认音轨为 MP4，可限制分辨率或去掉声音。</p>
     </header>
-    <el-form :model="form" label-width="120px">
-      <el-form-item label="源视频">
-        <div class="field-row">
-          <el-input :model-value="form.file?.path || ''" placeholder="尚未选择" readonly />
-          <el-button @click="selectVideo">选择</el-button>
-        </div>
-      </el-form-item>
-      <el-form-item label="模式">
+    <VideoInspection :file="form.file" :active="active" @inspected="info = $event">
+      <el-button :disabled="loading" @click="selectVideo">{{ form.file ? '更换视频' : '选择视频' }}</el-button>
+    </VideoInspection>
+    <el-form :model="form" :disabled="loading" label-width="106px">
+      <el-form-item label="压缩模式">
         <el-radio-group v-model="form.mode">
-          <el-radio-button label="preset">预设</el-radio-button>
-          <el-radio-button label="bitrate">码率</el-radio-button>
-          <el-radio-button label="size">目标大小</el-radio-button>
+          <el-radio-button value="preset">质量预设</el-radio-button>
+          <el-radio-button value="bitrate">视频码率</el-radio-button>
+          <el-radio-button value="size">目标体积</el-radio-button>
         </el-radio-group>
       </el-form-item>
-      <el-form-item v-if="form.mode === 'bitrate'" label="码率">
-        <el-input v-model="form.bitrate" placeholder="例如 1500k" />
+      <el-form-item v-if="form.mode === 'bitrate'" label="视频码率">
+        <el-input v-model="form.bitrate" placeholder="例如 1500k 或 2.5M" />
       </el-form-item>
-      <el-form-item v-else-if="form.mode === 'size'" label="目标大小 (MB)">
-        <el-input-number v-model="form.targetSizeMB" :min="5" :max="5000" />
-      </el-form-item>
-      <template v-else>
-        <el-form-item label="预设">
-          <el-select v-model="form.preset" style="width: 200px">
-            <el-option label="高清优先" value="high" />
-            <el-option label="均衡" value="balanced" />
-            <el-option label="体积最小" value="small" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="FFmpeg 预设">
-          <el-select v-model="form.ffPreset" style="width: 200px">
-            <el-option label="极快（调试用）" value="ultrafast" />
-            <el-option label="很快（画质较低）" value="superfast" />
-            <el-option label="快速（体积较小）" value="fast" />
-            <el-option label="均衡（推荐）" value="medium" />
-            <el-option label="更好画质（编码更慢）" value="slow" />
-          </el-select>
-        </el-form-item>
-      </template>
-      <el-form-item label="输出目录">
+      <el-form-item v-else-if="form.mode === 'size'" label="目标体积">
         <div class="field-row">
-          <el-input v-model="form.outputDir" placeholder="自动创建" readonly />
-          <el-button @click="selectDir">目录</el-button>
+          <el-input-number v-model="form.targetSizeMB" :min="0.01" :precision="2" />
+          <span>MB · 两遍编码</span>
         </div>
       </el-form-item>
+      <el-form-item v-else label="画质">
+        <el-radio-group v-model="form.preset">
+          <el-radio-button value="high">高清</el-radio-button>
+          <el-radio-button value="balanced">均衡</el-radio-button>
+          <el-radio-button value="small">小体积</el-radio-button>
+        </el-radio-group>
+      </el-form-item>
+      <el-form-item label="最大高度">
+        <el-select v-model="form.maxHeight" style="width: 220px">
+          <el-option :value="0" label="保持原尺寸" />
+          <el-option v-for="height in [2160, 1440, 1080, 720, 480, 360]" :key="height" :value="height" :label="height + ' 像素 · 不放大'" />
+        </el-select>
+      </el-form-item>
+      <el-form-item label="编码速度">
+        <el-select v-model="form.ffPreset" style="width: 220px">
+          <el-option label="极快" value="ultrafast" />
+          <el-option label="很快" value="superfast" />
+          <el-option label="快速" value="fast" />
+          <el-option label="均衡" value="medium" />
+          <el-option label="慢速 · 优先压缩效率" value="slow" />
+        </el-select>
+      </el-form-item>
+      <el-form-item v-if="info?.summary?.audioTracks !== 0" label="声音">
+        <div class="field-row">
+          <el-checkbox v-model="form.mute">静音</el-checkbox>
+          <template v-if="!form.mute">
+            <el-input-number v-model="form.audioBitrateKbps" :min="32" :max="320" :precision="0" :step="16" aria-label="音频码率" />
+            <span>kb/s · AAC</span>
+          </template>
+        </div>
+      </el-form-item>
+      <VideoDestination :form="form" folder="compress" extension="mp4" />
+      <el-form-item v-if="plan.error || plan.message">
+        <el-alert :type="plan.error ? 'warning' : 'info'" :title="plan.error || plan.message" :closable="false" />
+      </el-form-item>
       <el-form-item>
-        <el-button type="primary" :loading="loading" @click="runCompress">开始压缩</el-button>
+        <el-button type="primary" :loading="loading" :disabled="!info || !!plan.error" @click="compress">开始压缩</el-button>
       </el-form-item>
     </el-form>
-    <VideoInspection :file="form.file" />
-    <el-alert v-if="form.result" type="success" :closable="false" show-icon>
-      <template #title>
-        已输出：<a class="link" @click.prevent="openFile(form.result)">{{ form.result }}</a>
-      </template>
-    </el-alert>
+    <VideoResult :result="result" />
   </section>
 </template>
-
-<style scoped>
-.link {
-  color: var(--ppx-neon-blue);
-  cursor: pointer;
-}
-</style>

@@ -1,9 +1,12 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { CircleCheck, Refresh, WarningFilled } from '@element-plus/icons-vue'
+import { callApi } from '@/utils/pyapi'
+import { outputLabel, localTargets } from './formats'
+import { conversionDirections } from '@/utils/conversionDirections'
 
 const props = defineProps({ engine: { type: Object, required: true } })
-const emit = defineEmits(['refresh'])
+const emit = defineEmits(['refresh', 'use-direction'])
 
 const groupLabels = {
   image: '图片',
@@ -25,6 +28,44 @@ const groups = computed(() =>
     targets: Array.isArray(group?.targets) ? group.targets : []
   }))
 )
+const source = ref('')
+const lookup = ref(null)
+const lookupError = ref('')
+const pending = ref(false)
+const nativeOffice = computed(() => conversionDirections.filter(({ source, target }) => target === 'pdf' && props.engine.officePdfInputs.includes(source)))
+const missingOfficeParts = computed(() => [...new Set(Object.values(props.engine.missingOfficeComponents || {}))])
+const inputOptions = computed(() => {
+  const native = props.engine.nativePdfWord ? ['pdf', ...props.engine.officePdfInputs, ...Object.keys(props.engine.nativeImages)] : []
+  const additional = props.engine.available ? [...groups.value.flatMap((group) => group.inputs), 'zip'] : []
+  return [...new Set([...native, ...additional])].filter((value) => /^[a-z0-9]+$/i.test(value)).sort()
+})
+
+let revision = 0
+const lookupTargets = async () => {
+  const current = ++revision
+  pending.value = false
+  lookupError.value = ''
+  lookup.value = null
+  if (!source.value || !inputOptions.value.includes(source.value) || props.engine.loading) return
+  if (!props.engine.available) {
+    lookup.value = { targets: localTargets(props.engine, source.value) }
+    return
+  }
+  pending.value = true
+  try {
+    const { ok, data, message } = await callApi('format_center_targets', { extensions: [source.value] })
+    if (current !== revision) return
+    if (!ok || !data?.items?.length) throw new Error(message || '无法获取当前格式')
+    const group = data.items[0]
+    if (group.targets?.length) lookup.value = group
+    else lookupError.value = group.error || '当前没有可用目标'
+  } catch (error) {
+    if (current === revision) lookupError.value = error.message || '查询失败'
+  } finally {
+    if (current === revision) pending.value = false
+  }
+}
+watch([source, () => props.engine.loading, () => props.engine.available], lookupTargets)
 </script>
 
 <template>
@@ -49,10 +90,43 @@ const groups = computed(() =>
       <el-tag :type="engine.available ? 'success' : 'warning'" effect="plain">{{ engine.runtime?.mode === 'bundled' ? 'PPX 内置' : engine.runtime?.mode === 'source' ? '开发源码' : engine.runtime?.mode === 'installed' ? '外部安装版' : '待修复' }}</el-tag>
     </div>
 
+    <section v-if="engine.nativePdfWord" class="format-section">
+      <div class="section-title">
+        <h3>PPX 本地转换</h3>
+        <p>PDF 转 Word 支持提取文字与表格、识别扫描页，或按整页图片保留版面。{{ engine.localOcr?.available ? '本机 OCR 已就绪。' : engine.localOcr?.detail }}</p>
+        <p>PDF 转 Excel 可逐表、逐页或按表头整理文字表格。扫描表格可单独识别并标出待核对单元格。逐页转 PNG 或 JPG 时可指定分辨率，每份 PDF 对应一个 ZIP。</p>
+        <p v-if="engine.officePdfInputs.length">可用 LibreOffice 转为 PDF 的本地格式包括 {{ engine.officePdfInputs.join('、').toUpperCase() }}。</p>
+        <p v-if="missingOfficeParts.length">部分办公格式无法导出 PDF，请补装 LibreOffice {{ missingOfficeParts.join('、') }} 组件。</p>
+        <p v-if="Object.keys(engine.nativeImages).length">静态图片可按本机编码能力转换。请在下方选择源格式查询目标，动图和多页图片需使用支持保留各帧的引擎。</p>
+      </div>
+      <div class="available-targets">
+        <el-button type="primary" plain @click="emit('use-direction', 'pdf', 'docx')">PDF 转 Word</el-button>
+        <el-button v-for="format in engine.pdfTargets.filter((entry) => entry !== 'docx')" :key="format" plain @click="emit('use-direction', 'pdf', format)">PDF 转 {{ format === 'xlsx' ? 'Excel' : format.toUpperCase() }}</el-button>
+        <el-button v-for="pair in nativeOffice" :key="pair.id" plain @click="emit('use-direction', pair.source, pair.target)">{{ pair.label }}</el-button>
+      </div>
+    </section>
+    <section v-if="inputOptions.length" class="format-section">
+      <div class="section-title">
+        <h3>从源格式查找转换方式</h3>
+        <p>无需选择文件。点击目标可预选转换方向，已有文件需确认后才会更新。</p>
+      </div>
+      <el-select v-model="source" class="source-select" placeholder="搜索源格式，如 PDF、DOCX" aria-label="搜索源格式" clearable filterable :disabled="engine.loading">
+        <el-option v-for="item in inputOptions" :key="item" :label="item.toUpperCase()" :value="item" />
+      </el-select>
+      <div v-if="pending" role="status" class="lookup-status">正在查询本机引擎…</div>
+      <div v-else-if="lookupError" role="alert" class="lookup-status">{{ lookupError }} <el-button text size="small" type="primary" @click="lookupTargets">重试</el-button></div>
+      <template v-else-if="lookup">
+        <div v-if="lookup.experimental" class="lookup-status">此格式仍处于试用阶段，请核对输出。</div>
+        <div v-if="lookup.officeIssue" class="lookup-status">{{ lookup.officeIssue }}</div>
+        <div class="available-targets">
+          <el-button v-for="target in lookup.targets" :key="target" size="small" @click="emit('use-direction', source, target)">{{ outputLabel(target, source) }}</el-button>
+        </div>
+      </template>
+    </section>
     <section v-if="groups.length" class="format-section">
       <div class="section-title">
-        <h3>当前环境可用格式</h3>
-        <p>目标格式会根据 FFmpeg、LibreOffice、Poppler、Tesseract 等组件动态收敛。</p>
+        <h3>转换引擎格式概览</h3>
+        <p>同组内不同源格式的支持范围可能不同，安装的本地组件也会影响可选目标，具体以上方查询为准。</p>
       </div>
       <div class="format-list">
         <article v-for="group in groups" :key="group.id">
@@ -135,6 +209,22 @@ const groups = computed(() =>
 .status-line b {
   color: var(--ppx-text-primary);
   font-size: 13px;
+}
+.source-select {
+  width: min(100%, 300px);
+}
+.lookup-status,
+.available-targets {
+  margin-top: 12px;
+  font-size: 13px;
+}
+.available-targets {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.available-targets .el-button {
+  margin: 0;
 }
 .format-section,
 .setup-section {

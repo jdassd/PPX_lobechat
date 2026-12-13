@@ -1,10 +1,8 @@
 <script setup>
 import { useDraft } from '../../../utils/workspace'
-import { ref } from 'vue'
-import { ElMessage } from 'element-plus'
-import { callApi as pyCall, callApiRaw, hasPyApi } from '@/utils/pyapi'
-
-const loading = ref(false)
+import BatchSource from './BatchSource.vue'
+import FileReview from './FileReview.vue'
+import { openPath, parseExtensions, useFileBatch } from './useFileBatch'
 
 const state = useDraft('file/parts/CopyPanel/state', {
   sourceDir: '',
@@ -12,113 +10,65 @@ const state = useDraft('file/parts/CopyPanel/state', {
   keyword: '',
   extensions: '',
   recursive: true,
-  conflictPolicy: 'skip',
-  result: null
+  conflictPolicy: 'skip'
 })
-
-const parseExtensions = (value) =>
-  value
-    .split(',')
-    .map((item) => item.trim().replace('.', ''))
-    .filter(Boolean)
-
-const ensurePyReady = () => {
-  if (!hasPyApi()) {
-    ElMessage.warning('该功能需在桌面客户端中使用')
-    return false
-  }
-  return true
-}
-
-const chooseDir = async (current = '') => {
-  if (!ensurePyReady()) return null
-  return callApiRaw('system_pySelectDirDialog', current)
-}
-
-const selectCopySource = async () => {
-  const dir = await chooseDir(state.sourceDir)
-  if (dir) state.sourceDir = dir
-}
-
-const selectCopyTarget = async () => {
-  const dir = await chooseDir(state.targetDir)
-  if (dir) state.targetDir = dir
-}
-
-const runCopy = async () => {
-  if (!ensurePyReady()) return
-  if (!state.sourceDir || !state.targetDir) {
-    ElMessage.warning('请选择源目录和目标目录')
-    return
-  }
-  loading.value = true
-  try {
-    const {
-      ok,
-      data: res,
-      message
-    } = await pyCall('file_batch_copy', {
-      sourceDir: state.sourceDir,
-      targetDir: state.targetDir,
-      keyword: state.keyword,
-      extensions: parseExtensions(state.extensions || ''),
-      recursive: state.recursive,
-      conflictPolicy: state.conflictPolicy
-    })
-    if (ok) {
-      state.result = res
-      ElMessage.success(message || '复制完成')
-    } else {
-      ElMessage.error(message || '复制失败')
-    }
-  } catch (error) {
-    ElMessage.error(error?.message || '复制失败')
-  } finally {
-    loading.value = false
-  }
-}
+if (state.conflictPolicy === 'overwrite') state.conflictPolicy = 'rename'
+const options = () => ({
+  sourceDir: state.sourceDir,
+  targetDir: state.targetDir,
+  keyword: state.keyword,
+  extensions: parseExtensions(state.extensions),
+  recursive: state.recursive,
+  conflictPolicy: state.conflictPolicy
+})
+const { busy, error, previewing, canExecute, needsPreview, selected, rows, result, choose, execute } = useFileBatch('file_batch_copy', state, options, {
+  requireReview: () => false
+})
 </script>
 
 <template>
-  <section class="panel">
+  <section class="panel copy-panel">
     <header>
-      <h4>按规则复制文件</h4>
-      <p>按关键字 / 扩展名筛选，自动复制到目标目录</p>
+      <h4>批量复制文件</h4>
+      <p>保留目录结构，自动排除源目录内的目标文件夹。可直接复制，或先预览并勾选文件。</p>
     </header>
-    <el-form :model="state" label-width="120px">
-      <el-form-item label="源目录">
-        <div class="field-row">
-          <el-input v-model="state.sourceDir" placeholder="选择源目录" readonly />
-          <el-button @click="selectCopySource">选择</el-button>
-        </div>
-      </el-form-item>
+    <el-form :model="state" label-width="105px" :disabled="busy" @submit.prevent>
+      <BatchSource v-model:keyword="state.keyword" v-model:extensions="state.extensions" v-model:recursive="state.recursive" :directory="state.sourceDir" @choose="choose('sourceDir')" />
       <el-form-item label="目标目录">
         <div class="field-row">
-          <el-input v-model="state.targetDir" placeholder="选择目标目录" readonly />
-          <el-button @click="selectCopyTarget">选择</el-button>
+          <el-input v-model="state.targetDir" placeholder="选择目标目录" :title="state.targetDir" readonly />
+          <el-button @click="choose('targetDir')">选择目录</el-button>
         </div>
       </el-form-item>
-      <el-form-item label="关键字">
-        <el-input v-model="state.keyword" placeholder="可选" />
-      </el-form-item>
-      <el-form-item label="扩展名">
-        <el-input v-model="state.extensions" placeholder="例如：pdf,jpg" />
-      </el-form-item>
-      <el-form-item label="选项">
-        <el-checkbox v-model="state.recursive">包含子目录</el-checkbox>
-        <el-select v-model="state.conflictPolicy" style="width: 200px">
-          <el-option label="冲突跳过" value="skip" />
-          <el-option label="覆盖同名文件" value="overwrite" />
-        </el-select>
+      <el-form-item label="遇到同名">
+        <el-radio-group v-model="state.conflictPolicy">
+          <el-radio-button value="skip">跳过</el-radio-button>
+          <el-radio-button value="rename">保留两份，自动编号</el-radio-button>
+        </el-radio-group>
       </el-form-item>
       <el-form-item>
-        <el-button type="primary" :loading="loading" @click="runCopy">开始复制</el-button>
+        <el-button type="primary" plain :disabled="!state.sourceDir || !state.targetDir" @click="execute(true)">{{ needsPreview ? '重新预览去向' : '预览去向' }}</el-button>
+        <el-button type="primary" :disabled="!state.sourceDir || !state.targetDir || !canExecute" @click="execute(false)">{{ previewing ? '复制所选（' + selected.size + '）' : '开始复制' }}</el-button>
+        <el-button v-if="result?.copied" text @click="openPath(result.outputDir)">打开目标目录</el-button>
       </el-form-item>
     </el-form>
-    <el-descriptions v-if="state.result" :column="3" border size="small">
-      <el-descriptions-item label="已复制">{{ state.result.copied }}</el-descriptions-item>
-      <el-descriptions-item label="跳过">{{ state.result.skipped }}</el-descriptions-item>
-      <el-descriptions-item label="总大小">{{ state.result.sizeText }}</el-descriptions-item>
-    </el-descriptions>
+    <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
+    <p v-if="needsPreview" class="scope-note">再次复制前请重新预览。上次有失败项时，只会预选仍可处理的失败文件。</p>
+    <FileReview v-model:selected="selected" :rows="rows" :disabled="busy" :previewing="previewing" :skipped-links="result?.skippedLinks" :skipped-internal="result?.skippedInternal" />
   </section>
 </template>
+
+<style scoped>
+.copy-panel .field-row {
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.copy-panel .field-row .el-input {
+  flex: 1 1 170px;
+  min-width: 100px;
+}
+.scope-note {
+  color: var(--ppx-text-muted);
+  font-size: 13px;
+}
+</style>

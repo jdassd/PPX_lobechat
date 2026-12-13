@@ -46,7 +46,9 @@ pnpm run prepare:flyingmouse
 - 未选择输出目录时，结果写入系统下载目录下的 `PPX转换结果/`。
 - 每个文件独立执行；批量中的某一项失败不会丢失已成功的输出。
 - 转换、图片合成 PDF 与 PDF 合并均进入 PPX 持久任务队列。
+- 静态图片目标取 FlyingMouse 和本机编码器所支持格式的并集。自动模式下，缺少引擎或引擎明确报告不支持目标组合时，PPX 可以接手支持的单图转换。内容解码失败时保留错误。选择 PPX 静态转换可指定编码质量与背景，设置仅作用于支持的图片组合，详见[图片转换参数](benchmarks/images.md)。
 - PDF 加密与解密继续使用 PPX 的“PDF 工具 → 安全副本”，转换中心不会把密码传入外部命令参数。
+- 使用内置 CLI 转换文件时，PPX 以本次临时工作目录设置 `FLYINGMOUSE_RUNTIME_DIR`。转换引擎生成的外置图片位于 `converted/<文档名>.assets/`，CLI 只下载 Markdown 主文件。PPX 从该次转换目录读取图片，发布为同组 `images/` 并调整相对路径，详见[配图处理](../api/core/markdown_assets.py)。不读取其他批次的缓存图片。
 
 ## 作者、授权与第三方许可
 

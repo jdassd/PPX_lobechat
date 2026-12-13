@@ -6,8 +6,40 @@ import re
 BINDING = re.compile(r'\{\{\s*([a-zA-Z_][\w]*(?:\.[\w-]+)*)\s*\}\}')
 
 
+class DeferredBinding(str):
+    """The preflight pass has seen a reference to a not-yet-run producer."""
+
+
 class ResolutionLimitError(ValueError):
     """An inspection exceeded its expansion budget; execution has no such default."""
+
+
+def walk_bindings(value, path=''):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            escaped = key.replace('~', '~0').replace('/', '~1')
+            yield from walk_bindings(item, f'{path}/{escaped}')
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from walk_bindings(item, f'{path}/{index}')
+    elif isinstance(value, str):
+        for match in BINDING.finditer(value):
+            yield path, match.group(1)
+
+
+def validate_step_dependencies(steps):
+    """Refuse to start work if a named producer is missing or has been disabled."""
+    active = set()
+    for step in steps:
+        if step.get('enabled') is False:
+            continue
+        for _, expression in walk_bindings(step.get('args')):
+            parts = expression.split('.')
+            if parts[0] == 'steps' and len(parts) > 1 and parts[1] not in active:
+                raise ValueError(f'步骤 {step["id"]} 需要先启用并执行步骤 {parts[1]}，请检查顺序和引用')
+        active.add(step['id'])
+    if not active:
+        raise ValueError('请至少启用一个步骤')
 
 
 def lookup(context, expression):

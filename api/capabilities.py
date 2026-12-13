@@ -5,9 +5,13 @@ from __future__ import annotations
 
 import importlib.util
 import shutil
-import sys
-from pathlib import Path
 
+from api.core.image_conversion import native_image_targets
+from api.core.ocr_runtime import local_ocr_status
+from api.core.conversion_pages import missing_office_components
+from api.core.office_pdf import office_pdf_inputs
+from api.core.office_runtime import find_libreoffice, office_components
+from api.core.video_runtime import find_video_program
 from api.format_center import discover_flyingmouse_runtime
 from api.utils.error_handler import api_success, safe_execute
 from pyapp.config.config import Config
@@ -24,27 +28,24 @@ class CapabilitiesMixin:
             return False
 
     @staticmethod
-    def _find_libreoffice() -> str:
-        candidates = []
-        if sys.platform == 'darwin':
-            candidates.append('/Applications/LibreOffice.app/Contents/MacOS/soffice')
-        elif sys.platform.startswith('win'):
-            candidates.extend([
-                r'C:\Program Files\LibreOffice\program\soffice.exe',
-                r'C:\Program Files (x86)\LibreOffice\program\soffice.exe',
-            ])
-        candidates.extend(filter(None, (shutil.which('soffice'), shutil.which('libreoffice'))))
-        return next((path for path in candidates if Path(path).exists()), '')
+    def _find_libreoffice(runtime=None) -> str:
+        return find_libreoffice(runtime or discover_flyingmouse_runtime())
 
     @safe_execute
     def capabilities_get(self):
-        rapidocr_ready = self._module_available('rapidocr')
-        onnx_ready = self._module_available('onnxruntime')
-        ffmpeg_path = shutil.which('ffmpeg') or ''
-        ffprobe_path = shutil.which('ffprobe') or ''
-        libreoffice_path = self._find_libreoffice()
+        ocr = local_ocr_status()
+        ffmpeg_path = find_video_program('ffmpeg', shutil.which) or ''
+        ffprobe_path = find_video_program('ffprobe', shutil.which) or ''
         playwright_ready = self._module_available('playwright')
         flyingmouse_runtime = discover_flyingmouse_runtime()
+        libreoffice_path = self._find_libreoffice(flyingmouse_runtime)
+        components = office_components(libreoffice_path)
+        local_office_inputs = office_pdf_inputs(libreoffice_path)
+        office_ready = bool(libreoffice_path) and any(ready is not False for ready in components.values())
+        office_detail = libreoffice_path or '按页处理 Word 和本地排版预览需要 LibreOffice'
+        missing = [name.title() for name, ready in components.items() if ready is False]
+        if libreoffice_path and missing:
+            office_detail += '，缺少 ' + '、'.join(missing) + ' 组件'
         chromium_ready = False
         if playwright_ready and hasattr(self, '_wa_chromium_installed'):
             try:
@@ -56,8 +57,7 @@ class CapabilitiesMixin:
             'ocr': {
                 'id': 'ocr',
                 'name': '离线 OCR',
-                'available': rapidocr_ready and onnx_ready,
-                'detail': 'RapidOCR 与 ONNX Runtime 已就绪' if rapidocr_ready and onnx_ready else '缺少 RapidOCR 或 ONNX Runtime',
+                **ocr,
             },
             'ffmpeg': {
                 'id': 'ffmpeg',
@@ -67,9 +67,14 @@ class CapabilitiesMixin:
             },
             'libreoffice': {
                 'id': 'libreoffice',
-                'name': 'Word 真实分页',
-                'available': bool(libreoffice_path),
-                'detail': libreoffice_path or '按页处理 Word 需要安装 LibreOffice',
+                'name': 'Office 排版与 PDF 导出',
+                'available': office_ready,
+                'partial': office_ready and bool(missing),
+                'components': components,
+                'officePdfInputs': local_office_inputs,
+                'missingOfficeComponents': missing_office_components(
+                    flyingmouse_runtime, libreoffice_path, local_office_inputs),
+                'detail': office_detail,
             },
             'playwright': {
                 'id': 'playwright',
@@ -81,13 +86,8 @@ class CapabilitiesMixin:
                 'id': 'flyingmouse',
                 'name': '全格式转换引擎',
                 'available': bool(flyingmouse_runtime.get('available')),
+                'nativeImages': native_image_targets(),
                 'detail': flyingmouse_runtime.get('detail') or '未检测到 FlyingMouse Format',
-            },
-            'system': {
-                'id': 'system',
-                'name': '系统高级功能',
-                'available': Config.appSystem == 'Windows',
-                'detail': '支持只读启动项与进程查看' if Config.appSystem == 'Windows' else '高级系统功能仅支持 Windows',
             },
         }
         return api_success(platform=Config.appSystem, capabilities=capabilities)

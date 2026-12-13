@@ -1,4 +1,5 @@
 import { ref } from 'vue'
+import { actionKey, currentTarget } from './toolTargets'
 
 // 首页「最近活动」: 记录最近打开的工具和具体动作（本地存储）。
 const KEY = 'ppx-recents'
@@ -7,7 +8,15 @@ const MAX = 6
 export function getRecents() {
   try {
     const list = JSON.parse(localStorage.getItem(KEY) || '[]')
-    return Array.isArray(list) ? list.filter((item) => !String(item?.tool || '').startsWith('mindmap')) : []
+    if (!Array.isArray(list)) return []
+    const items = new Map()
+    for (const item of list) {
+      if (!item || typeof item.tool !== 'string' || /^(mindmap|system)$/.test(item.tool)) continue
+      const target = currentTarget(item.tool, item.feature || '', item.direction)
+      const key = actionKey(target)
+      if (!items.has(key)) items.set(key, { ...target, ts: item.ts })
+    }
+    return [...items.values()].slice(0, MAX)
   } catch {
     return []
   }
@@ -15,11 +24,12 @@ export function getRecents() {
 
 export const recentActions = ref(getRecents())
 
-export function pushRecent(toolId, featureId = '') {
+export function pushRecent(toolId, featureId = '', direction = '') {
   if (!toolId || toolId === 'home') return
-  const key = `${toolId}:${featureId || ''}`
-  let list = getRecents().filter((r) => `${r.tool}:${r.feature || ''}` !== key)
-  list.unshift({ tool: toolId, feature: featureId || '', ts: Date.now() })
+  const target = currentTarget(toolId, featureId, direction)
+  const key = actionKey(target)
+  let list = recentActions.value.filter((entry) => actionKey(entry) !== key)
+  list.unshift({ ...target, ts: Date.now() })
   list = list.slice(0, MAX)
   recentActions.value = list
   try {

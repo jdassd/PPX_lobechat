@@ -92,6 +92,7 @@ def scan_duplicates(directory, filters, limit, mode='content', *, max_hash_secon
                     # not independently reclaimable copies. Unknown inode = path.
                     identity = (metadata.st_dev, metadata.st_ino) if metadata.st_ino else str(path)
                     identities[item['path']] = identity
+                    item['modified'] = metadata.st_mtime
                     groups[(item['size'], digest)].append(item)
                 except (OSError, ValueError) as exc:
                     issue(path, 'DUPLICATE_CHANGED_OR_UNREADABLE', str(exc))
@@ -102,13 +103,20 @@ def scan_duplicates(directory, filters, limit, mode='content', *, max_hash_secon
     for key, members in groups.items():
         if len(members) < 2:
             continue
-        copies = len({identities[item['path']] for item in members}) if mode == 'content' else None
+        # Group-local ordinals identify aliases without exposing device or inode
+        # numbers to JS (where large integer identities lose precision).
+        numbers = {}
+        copy_ids = None
+        if mode == 'content':
+            copy_ids = [numbers.setdefault(identities[item['path']], len(numbers) + 1) for item in members]
+        copies = len(numbers) if copy_ids is not None else None
         redundant = members[0]['size'] * max(0, copies - 1) if copies is not None else None
         if copies is not None:
             result['hardLinkAliases'] += len(members) - copies
             duplicate_bytes += redundant
         result['groups'].append({'count': len(members), 'files': [item['path'] for item in members],
                                  'sizes': [item['size'] for item in members],
+                                 'modified': [item['modified'] for item in members], 'copyIds': copy_ids,
                                  'sizeEach': format_bytes(members[0]['size']) if mode == 'content' else '大小可能不同',
                                  'digest': key[1] if mode == 'content' else None,
                                  'independentCopies': copies, 'duplicateBytes': redundant})
@@ -118,12 +126,17 @@ def scan_duplicates(directory, filters, limit, mode='content', *, max_hash_secon
                   spaceSaved=format_bytes(duplicate_bytes) if mode == 'content' else None)
     result['summary'] = {name: result[name] for name in (
         'mode', 'scanned', 'complete', 'truncated', 'partial', 'totalGroups', 'limit',
-        'scannedEntries', 'skippedLinks', 'errorCount', 'errors', 'hashedFiles',
+        'scannedEntries', 'skippedLinks', 'skippedInternal', 'errorCount', 'errors', 'hashedFiles',
         'candidateFiles', 'hardLinkAliases', 'duplicateBytes')}
     result['summary'].update(scanId=uuid.uuid4().hex, scannedAt=datetime.now(timezone.utc).isoformat(),
                              directory=str(Path(directory).resolve()),
                              scope={'extensions': filters.get('extensions', []), 'keyword': filters.get('keyword', ''),
                                     'recursive': filters.get('recursive', True),
+                                    'minSize': filters.get('min_size', 0), 'maxSize': filters.get('max_size', 0),
+                                    'modifiedStart': filters.get('start_time', 0), 'modifiedEnd': filters.get('end_time', 0),
+                                    'matchMode': filters.get('match_mode', 'contains'),
+                                    'matchPath': filters.get('match_path', False),
+                                    'caseSensitive': filters.get('case_sensitive', False),
                                     'excludeDirectory': str(filters.get('exclude_directory') or '')})
     return result
 
@@ -150,10 +163,25 @@ def export_duplicate_report(groups, summary, output_dir):
         files, sizes = group['files'], group['sizes']
         if len(files) < 2 or len(files) != len(sizes) or group.get('count') != len(files):
             raise ValueError('扫描分组数量不一致')
-        for path, size in zip(files, sizes, strict=True):
+        times = group.get('modified')
+        numbers = group.get('copyIds')
+        for optional in (times, numbers):
+            if optional is not None and (not isinstance(optional, list) or len(optional) != len(files)):
+                raise ValueError('扫描时修改时间或文件编号与文件数量不一致')
+        for position, (path, size) in enumerate(zip(files, sizes, strict=True)):
             if not isinstance(path, str) or not path or len(path) > 32767 or not isinstance(size, int) or isinstance(size, bool) or size < 0:
                 raise ValueError('文件路径或字节数格式错误')
-            rows.append([index, path, size, group.get('digest') or '未比较内容', group.get('independentCopies'), group.get('duplicateBytes')])
+            modified = '未记录'
+            if times is not None:
+                try:
+                    modified = datetime.fromtimestamp(times[position], timezone.utc).astimezone().isoformat(timespec='seconds')
+                except (OverflowError, OSError, ValueError, TypeError):
+                    modified = '时间超出范围'
+            number = numbers[position] if numbers is not None else None
+            if number is not None and (type(number) is not int or not 1 <= number <= len(files)):
+                raise ValueError('组内文件编号无效')
+            rows.append([index, path, size, group.get('digest') or '未比较内容', group.get('independentCopies'),
+                         group.get('duplicateBytes'), modified, number])
     # The bounded report uses a normal workbook so canceled row construction
     # cannot leave open write-only worksheet temporary files.
     book = Workbook()
@@ -163,6 +191,8 @@ def export_duplicate_report(groups, summary, output_dir):
     sheet.freeze_panes = 'A2'
     sheet.column_dimensions['B'].width = 75
     sheet.column_dimensions['D'].width = 68
+    for column, width in {'C': 20, 'E': 20, 'F': 39, 'G': 31, 'H': 19}.items():
+        sheet.column_dimensions[column].width = width
     info.column_dimensions['A'].width = 24
     info.column_dimensions['B'].width = 100
 
@@ -187,12 +217,15 @@ def export_duplicate_report(groups, summary, output_dir):
         append(info, ['完整性', '完整' if summary['complete'] else '不完整，仅列出已确认候选'])
         append(info, ['比较方式', 'SHA-256 内容比较' if summary['mode'] == 'content' else '同名候选，未比较内容'])
         append(info, ['体积说明', '内容模式按独立文件身份估算多余逻辑字节；硬链接别名不重复计数，不代表磁盘实际可释放空间。'])
+        append(info, ['组内文件编号', '同组同编号的路径指向同一份文件。仅比较名称或旧快照未记录时留空。'])
         for key, value in summary.items():
             append(info, [key, value])
-        append(sheet, ['分组', '文件路径', '扫描时字节数', 'SHA-256 / 比较说明', '组内独立文件数', '组内重复逻辑字节（勿按行累加）'])
+        append(sheet, ['分组', '文件路径', '扫描时字节数', 'SHA-256 / 比较说明', '组内独立文件数',
+                       '组内重复逻辑字节（勿按行累加）', '扫描时修改时间（含时区）', '组内文件编号'])
         for row in rows:
             checkpoint()
             append(sheet, row)
+        sheet.auto_filter.ref = sheet.dimensions
         return write_output(Path(output_dir) / '重复文件核对报告.xlsx', book.save)
     finally:
         book.close()

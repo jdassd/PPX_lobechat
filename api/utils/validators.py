@@ -8,6 +8,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Iterable, List, Sequence
 
+from api.core.outputs import generated_name
+
 
 def ensure_file_path(path: str | Path, allow_empty: bool = False) -> Path:
     """确保文件存在"""
@@ -44,7 +46,7 @@ def ensure_output_directory(source: Path, preferred: str | None, suffix: str) ->
     """根据源文件和偏好路径生成输出目录"""
     if preferred:
         return ensure_directory(preferred, auto_create=True)
-    fallback = source.parent / f'{source.stem}_{suffix}'
+    fallback = source.parent / generated_name(source.stem, f'_{suffix}')
     fallback.mkdir(parents=True, exist_ok=True)
     return fallback
 

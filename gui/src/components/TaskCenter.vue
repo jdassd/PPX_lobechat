@@ -3,87 +3,132 @@ import TaskItemResults from './shared/TaskItemResults.vue'
 import TaskOrigins from './shared/TaskOrigins.vue'
 import { computed, onActivated, onDeactivated, onUnmounted, reactive, ref, watch } from 'vue'
 import ResultActions from './shared/ResultActions.vue'
-import { CircleCheck, CircleClose, Clock, CopyDocument, Download, FolderOpened, Loading, RefreshRight, Search, VideoPause, VideoPlay, WarningFilled } from '@element-plus/icons-vue'
+import { CircleCheck, Clock, CopyDocument, Download, FolderOpened, Loading, RefreshRight, Search, VideoPause, VideoPlay, WarningFilled } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import { featureById, toolById } from '@/config/tools'
-import { callApi } from '@/utils/pyapi'
-import { hydrateBackendTasks, queuePaused, removeTasksByIds, tasks } from '@/utils/taskCenter'
-import { extractFailedTaskFiles, recoverFailedTaskToDraft } from '@/utils/workspace'
+import { statusMeta } from '@/config/taskStatus'
+import { directionById } from '@/utils/conversionDirections'
+import { currentTarget } from '@/utils/toolTargets'
+import { callApi, callApiRaw } from '@/utils/pyapi'
+import { followTasks, hydrateBackendTasks, mapBackendTasks, queuePaused, removeTasksByIds, tasks } from '@/utils/taskCenter'
+import { extractFailedTaskFiles, useFailedTaskRecovery } from '@/utils/taskRecovery'
+import { pendingWebResult } from '@/utils/workspace'
 
+const props = defineProps({ initialTab: { type: String, default: '' } })
 const emit = defineEmits(['open'])
 const query = ref('')
 const statusFilter = ref('all')
 const toolFilter = ref('all')
+const focusedId = ref('')
 const page = ref(1)
 const pageSize = ref(20)
 const serverRecords = ref(null)
-const serverTotal = ref(0)
+const historyIndex = ref(null)
+const matchingIds = ref([])
+const appliedFilters = ref('')
 const selectedIds = ref([])
 const backendStats = ref(null)
 const refreshing = ref(false)
+const refreshError = ref('')
+const exporting = ref(false)
+const executingBatch = ref(false)
+const retrying = reactive(new Set())
+const batchProgress = ref('')
+const moving = ref(false)
+const queueVersion = ref(null)
+const waitingCount = ref(0)
+const queueView = computed(() => statusFilter.value === 'queued' && !focusedId.value && !query.value.trim() && toolFilter.value === 'all')
+const lastExport = ref(null)
+const showInsights = ref(false)
 const cleanupVisible = ref(false)
 const cleanupLoading = ref(false)
+const { pending: editingTask, cancel: cancelEdit, recover } = useFailedTaskRecovery()
 const cleanupForm = reactive({ scope: 'filtered', statuses: ['success', 'failed', 'interrupted', 'canceled'], olderThanDays: 0 })
 let refreshTimer = null
 let refreshAgain = false
 let queuedNotification = false
 
+const activeStatuses = ['queued', 'running', 'canceling']
+const attentionStatuses = ['partial', 'failed', 'interrupted', 'canceled']
+const statuses = computed(() => {
+  if (statusFilter.value === 'all') return []
+  if (statusFilter.value === 'active') return activeStatuses
+  if (statusFilter.value === 'attention') return attentionStatuses
+  return [statusFilter.value]
+})
 const taskStats = computed(() => {
   if (backendStats.value) return backendStats.value
   const counts = tasks.value.reduce((output, task) => ({ ...output, [task.status]: (output[task.status] || 0) + 1 }), {})
-  const decisive = (counts.success || 0) + (counts.failed || 0)
+  const decisive = (counts.success || 0) + (counts.failed || 0) + (counts.partial || 0)
   const durations = tasks.value.filter((task) => task.startedAt && task.endedAt).map((task) => Math.max(0, (task.endedAt - task.startedAt) / 1000))
   return {
-    active: (counts.queued || 0) + (counts.running || 0),
-    attention: (counts.failed || 0) + (counts.interrupted || 0) + (counts.canceled || 0),
+    active: activeStatuses.reduce((n, status) => n + (counts[status] || 0), 0),
+    attention: attentionStatuses.reduce((n, status) => n + (counts[status] || 0), 0),
     successRate: decisive ? Math.round(((counts.success || 0) * 1000) / decisive) / 10 : 0,
     averageDurationSeconds: durations.length ? durations.reduce((total, item) => total + item, 0) / durations.length : 0
   }
 })
+const allRecords = computed(() => historyIndex.value ?? tasks.value)
+const recordsById = computed(() => new Map(allRecords.value.map((task) => [task.id, task])))
 const toolOptions = computed(() => {
-  const ids = [...new Set(tasks.value.map((task) => task.tool).filter(Boolean))]
+  const ids = [...new Set(allRecords.value.map((task) => task.tool).filter(Boolean))]
   return ids.map((id) => ({ value: id, label: toolById(id)?.name || id }))
 })
 const filteredTasks = computed(() => {
+  if (historyIndex.value) {
+    return matchingIds.value.map((id) => recordsById.value.get(id)).filter(Boolean)
+  }
   const keyword = query.value.trim().toLowerCase()
   return tasks.value.filter((task) => {
-    if (statusFilter.value !== 'all' && task.status !== statusFilter.value) return false
+    if (focusedId.value && task.id !== focusedId.value) return false
+    if (statuses.value.length && !statuses.value.includes(task.status)) return false
     if (toolFilter.value !== 'all' && task.tool !== toolFilter.value) return false
     if (!keyword) return true
-    return `${task.label || ''} ${task.message || ''} ${task.output || ''} ${task.method || ''}`.toLowerCase().includes(keyword)
+    return [task.id, task.label, task.message, task.output, task.method, ...(task.inputItems || [])].join(' ').toLowerCase().includes(keyword)
   })
 })
+const selectedSet = computed(() => new Set(selectedIds.value))
+const selectedTasks = computed(() => selectedIds.value.map((id) => recordsById.value.get(id)).filter(Boolean))
+const selectedActive = computed(() => selectedTasks.value.filter((task) => activeStatuses.includes(task.status)))
+const selectedRetryable = computed(() => selectedTasks.value.filter((task) => attentionStatuses.includes(task.status) && task.retryable !== false))
 const pagedTasks = computed(() => {
-  if (serverRecords.value) return serverRecords.value.map((record) => tasks.value.find((task) => task.id === record.id) || record)
+  if (serverRecords.value) {
+    const live = new Map(tasks.value.map((task) => [task.id, task]))
+    return serverRecords.value.map((record) => {
+      const current = live.get(record.id)
+      if (!current || current.status !== 'queued') return current || record
+      // Positions all belong to a single queue snapshot, independent of progress polls.
+      return { ...current, queuePosition: record.queuePosition, queueExample: record.queueExample, queueFileCount: record.queueFileCount }
+    })
+  }
   const offset = (page.value - 1) * pageSize.value
   return filteredTasks.value.slice(offset, offset + pageSize.value)
 })
-const selectedTasks = computed(() => tasks.value.filter((task) => selectedIds.value.includes(task.id)))
-const selectedActive = computed(() => selectedTasks.value.filter((task) => ['queued', 'running', 'canceling'].includes(task.status)))
-const selectedRetryable = computed(() => selectedTasks.value.filter((task) => ['partial', 'failed', 'interrupted', 'canceled'].includes(task.status) && task.retryable !== false))
-const allVisibleSelected = computed(() => pagedTasks.value.length > 0 && pagedTasks.value.every((task) => selectedIds.value.includes(task.id)))
+const allVisibleSelected = computed(() => pagedTasks.value.length > 0 && pagedTasks.value.every((task) => selectedSet.value.has(task.id)))
+const filters = () => ({
+  page: page.value,
+  pageSize: pageSize.value,
+  query: query.value.trim(),
+  status: statuses.value.join(','),
+  order: ['active', 'queued'].includes(statusFilter.value) ? 'execution' : 'recent',
+  tool: toolFilter.value === 'all' ? '' : toolFilter.value,
+  taskId: focusedId.value,
+  includeIndex: true
+})
+const scopeReady = computed(() => !refreshError.value && appliedFilters.value === JSON.stringify(filters()))
+const canMove = computed(() => queueView.value && scopeReady.value && waitingCount.value > 1 && queueVersion.value !== null && !moving.value && !executingBatch.value)
+const exportable = computed(() => scopeReady.value && (selectedIds.value.length || filteredTasks.value.length) && !exporting.value)
 const dailyInsights = computed(() => backendStats.value?.daily || [])
 const maxDailyTotal = computed(() => Math.max(1, ...dailyInsights.value.map((item) => Number(item.total || 0))))
 const methodInsights = computed(() => (backendStats.value?.methodStats || []).filter((item) => item.method).slice(0, 5))
-const outputCount = computed(() => tasks.value.reduce((total, task) => total + (task.outputs?.length || 0), 0))
+const outputCount = ref(0)
 const cleanupCandidates = computed(() => {
   const terminal = new Set(cleanupForm.statuses)
-  const source = cleanupForm.scope === 'selected' ? selectedTasks.value : cleanupForm.scope === 'filtered' ? filteredTasks.value : tasks.value
+  const source = cleanupForm.scope === 'selected' ? selectedTasks.value : cleanupForm.scope === 'filtered' ? filteredTasks.value : allRecords.value
   const before = cleanupForm.olderThanDays > 0 ? Date.now() - cleanupForm.olderThanDays * 24 * 60 * 60 * 1000 : 0
   return source.filter((task) => terminal.has(task.status) && (!before || Number(task.endedAt || task.startedAt || 0) < before))
 })
-
-const statusMeta = {
-  partial: { label: '部分成功', type: 'warning', icon: WarningFilled },
-  canceling: { label: '取消中', type: 'warning', icon: Loading },
-  queued: { label: '排队中', type: 'info', icon: Clock },
-  running: { label: '处理中', type: 'primary', icon: Loading },
-  success: { label: '已完成', type: 'success', icon: CircleCheck },
-  failed: { label: '失败', type: 'danger', icon: CircleClose },
-  interrupted: { label: '已中断', type: 'warning', icon: WarningFilled },
-  canceled: { label: '已取消', type: 'info', icon: CircleClose }
-}
 
 const formatTime = (value) => {
   if (!value) return ''
@@ -108,7 +153,7 @@ const formatBytes = (value) => {
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
   return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`
 }
-const methodLabel = (method) => tasks.value.find((task) => task.method === method)?.label || method
+const methodLabel = (method) => allRecords.value.find((task) => task.method === method)?.label || method
 const shortDate = (value) => String(value || '').slice(5)
 
 const refreshTasks = async (notify = false) => {
@@ -118,20 +163,32 @@ const refreshTasks = async (notify = false) => {
     return
   }
   refreshing.value = true
-  const filters = () => ({ page: page.value, pageSize: pageSize.value, query: query.value, status: statusFilter.value === 'all' ? '' : statusFilter.value, tool: toolFilter.value === 'all' ? '' : toolFilter.value })
   const requested = filters()
+  const key = JSON.stringify(requested)
   try {
     const result = await callApi('task_list', requested)
-    if (result.ok && JSON.stringify(requested) === JSON.stringify(filters())) {
-      serverRecords.value = hydrateBackendTasks(result.data.tasks || [], result.data.paused)
-      serverTotal.value = result.data.total || 0
-      backendStats.value = result.data.stats || null
-      const knownIds = new Set(tasks.value.map((task) => task.id))
-      selectedIds.value = selectedIds.value.filter((id) => knownIds.has(id))
-      if (notify) ElMessage.success('任务状态已刷新')
-    }
-  } catch {
-    // 旧版后端仍可使用前端本地任务记录。
+    if (key !== JSON.stringify(filters())) return
+    if (!result.ok) throw new Error(result.message || '无法读取任务列表')
+    const data = result.data
+    if (!Array.isArray(data.taskIndex) || !Array.isArray(data.matchingIds)) throw new Error('请更新桌面端以获取完整任务清单')
+    const index = mapBackendTasks(data.taskIndex)
+    historyIndex.value = index
+    followTasks(index.filter((task) => activeStatuses.includes(task.status)).map((task) => task.id))
+    matchingIds.value = data.matchingIds
+    serverRecords.value = hydrateBackendTasks(data.tasks || [], data.paused)
+    queueVersion.value = data.queueVersion ?? null
+    waitingCount.value = data.queueSize ?? 0
+    backendStats.value = data.stats || null
+    outputCount.value = data.outputCount || 0
+    const knownIds = new Set(index.map((task) => task.id))
+    const matched = new Set(data.matchingIds)
+    selectedIds.value = selectedIds.value.filter((id) => knownIds.has(id) && matched.has(id))
+    appliedFilters.value = key
+    refreshError.value = ''
+    page.value = Math.min(page.value, Math.max(1, Math.ceil(data.matchingIds.length / pageSize.value)))
+    if (notify) ElMessage.success('任务状态已刷新')
+  } catch (error) {
+    if (key === JSON.stringify(filters())) refreshError.value = error.message || '任务列表暂时无法刷新'
   } finally {
     refreshing.value = false
     if (refreshAgain) {
@@ -143,31 +200,63 @@ const refreshTasks = async (notify = false) => {
   }
 }
 
+const resetFilters = (status = 'all') => {
+  focusedId.value = ''
+  query.value = ''
+  toolFilter.value = 'all'
+  statusFilter.value = status
+  page.value = 1
+}
+const focusTask = (id) => {
+  if (id) {
+    resetFilters()
+    focusedId.value = id
+    showInsights.value = false
+  } else focusedId.value = ''
+}
+watch(() => props.initialTab, focusTask, { immediate: true })
+
 onActivated(() => {
+  focusTask(props.initialTab)
   refreshTasks()
   refreshTimer = window.setInterval(() => refreshTasks(), 5000)
 })
 onDeactivated(() => {
-  if (refreshTimer) window.clearInterval(refreshTimer)
+  window.clearInterval(refreshTimer)
+  cleanupVisible.value = false
 })
-onUnmounted(() => {
-  if (refreshTimer) window.clearInterval(refreshTimer)
-})
+onUnmounted(() => window.clearInterval(refreshTimer))
 
-watch([query, statusFilter, toolFilter, pageSize], () => {
+watch([query, statusFilter, toolFilter, focusedId], () => {
+  selectedIds.value = []
   page.value = 1
+})
+watch(pageSize, () => {
+  page.value = 1
+})
+watch([query, statusFilter, toolFilter, focusedId, page, pageSize], () => {
+  cancelEdit()
   refreshTasks()
 })
-watch(page, () => refreshTasks())
-watch(
-  () => filteredTasks.value.length,
-  (total) => {
-    if (serverRecords.value) return
-    page.value = Math.min(page.value, Math.max(1, Math.ceil(total / pageSize.value)))
-  }
-)
 
-const openTask = (task) => emit('open', { tool: task.tool, feature: task.feature })
+const webResult = (task) => {
+  if (task.method === 'webauto_collect') return task.result?.resultId || ''
+  if (task.method === 'webauto_export') return task.result?.resultId || task.args?.[0]?.resultId || ''
+  return ''
+}
+const taskTarget = (task) => currentTarget(task.tool, webResult(task) ? 'collect' : task.feature, task.direction)
+const taskLocation = (task) => {
+  const { tool, feature, direction } = taskTarget(task)
+  const action = directionById(direction)?.label || featureById(tool, feature)?.label
+  const location = [toolById(tool)?.name, action].filter(Boolean).join(' · ') || '历史任务'
+  // The original tool is still the one used by the history filter.
+  if (task.tool !== tool) return (toolById(task.tool)?.name || '历史任务') + ' · 当前入口 ' + location
+  return location
+}
+const openTask = (task) => {
+  if (webResult(task)) pendingWebResult.value = webResult(task)
+  emit('open', taskTarget(task))
+}
 const openAsset = async (asset) => {
   if (!asset?.path) return
   const result = await callApi('system_pyOpenFile', asset.path)
@@ -187,18 +276,34 @@ const copyPath = async (asset) => {
   }
 }
 const cancelTask = async (task) => {
-  const result = await callApi('task_cancel', { id: task.id })
-  if (result.ok) {
+  try {
+    const result = await callApi('task_cancel', { id: task.id })
+    if (!result.ok) return ElMessage.error(result.message || '取消失败')
     ElMessage.success(result.message || '已请求取消')
     await refreshTasks()
-  } else ElMessage.error(result.message || '取消失败')
+  } catch (error) {
+    ElMessage.error(error.message || '取消失败')
+  }
 }
 const retryTask = async (task) => {
-  const result = await callApi('task_retry', { id: task.id })
-  if (result.ok) {
+  if (executingBatch.value || retrying.has(task.id)) return
+  cancelEdit()
+  retrying.add(task.id)
+  try {
+    const result = await callApi('task_retry', { id: task.id })
+    if (!result.ok) {
+      if (result.data?.latestRetryId) focusTask(result.data.latestRetryId)
+      return ElMessage.error(result.message || '重试失败')
+    }
+    followTasks([result.data.taskId])
     ElMessage.success('任务已重新加入队列')
+    if (focusedId.value) focusTask(result.data.taskId)
     await refreshTasks()
-  } else ElMessage.error(result.message || '重试失败')
+  } catch (error) {
+    ElMessage.error(error.message || '重试失败')
+  } finally {
+    retrying.delete(task.id)
+  }
 }
 const toggleTaskSelection = (task, checked) => {
   selectedIds.value = checked ? [...new Set([...selectedIds.value, task.id])] : selectedIds.value.filter((id) => id !== task.id)
@@ -208,11 +313,14 @@ const toggleVisibleSelection = (checked) => {
   selectedIds.value = checked ? [...new Set([...selectedIds.value, ...visibleIds])] : selectedIds.value.filter((id) => !visibleIds.includes(id))
 }
 const runBatchAction = async (action) => {
+  if (executingBatch.value || !scopeReady.value) return
+  cancelEdit()
   const candidates = action === 'cancel' ? selectedActive.value : selectedRetryable.value
   if (!candidates.length) return ElMessage.warning(action === 'cancel' ? '所选任务中没有活动任务' : '所选任务中没有可重试任务')
   const label = action === 'cancel' ? '取消' : '重试'
   try {
-    await ElMessageBox.confirm(`将批量${label} ${candidates.length} 个任务，是否继续？`, `批量${label}`, {
+    const explanation = action === 'retry' ? '将按勾选顺序把 ' + candidates.length + ' 个任务加入队尾。' : '将取消 ' + candidates.length + ' 个排队或处理中的任务。'
+    await ElMessageBox.confirm(explanation, `批量${label}`, {
       confirmButtonText: `批量${label}`,
       cancelButtonText: '返回',
       type: action === 'cancel' ? 'warning' : 'info'
@@ -221,28 +329,71 @@ const runBatchAction = async (action) => {
     return
   }
   const method = action === 'cancel' ? 'task_batch_cancel' : 'task_batch_retry'
-  const result = await callApi(method, { ids: candidates.map((task) => task.id) })
-  if (!result.ok) return ElMessage.error(result.message || `批量${label}失败`)
-  if (result.data.failed) ElMessage.warning(result.message)
-  else ElMessage.success(result.message)
-  selectedIds.value = []
-  await refreshTasks()
+  const submitted = new Set()
+  let reason = ''
+  executingBatch.value = true
+  try {
+    for (let offset = 0; offset < candidates.length; offset += 100) {
+      const ids = candidates.slice(offset, offset + 100).map((item) => item.id)
+      batchProgress.value = '正在' + label + ' · ' + offset + ' / ' + candidates.length
+      const result = await callApi(method, { ids })
+      const outcomes = result.data?.results
+      if (!Array.isArray(outcomes)) throw new Error(result.message || '读取批次处理结果失败')
+      for (const item of outcomes) {
+        if (item.ok) submitted.add(item.id)
+        else reason ||= item.message
+      }
+      if (action === 'retry') followTasks(outcomes.map((item) => item.taskId))
+    }
+  } catch (error) {
+    reason = error.message || '与任务队列的连接中断'
+  } finally {
+    selectedIds.value = selectedIds.value.filter((id) => !submitted.has(id))
+    const message = '已' + label + ' ' + submitted.size + ' / ' + candidates.length + ' 个任务'
+    if (submitted.size === candidates.length) ElMessage.success(message)
+    else ElMessage.warning(message + '。' + (reason || '其余任务未确认，请刷新核对'))
+    executingBatch.value = false
+    batchProgress.value = ''
+    await refreshTasks()
+  }
+}
+const moveInQueue = async (move, ids) => {
+  if (!canMove.value || !ids.length) return
+  const key = JSON.stringify(filters())
+  moving.value = true
+  try {
+    const result = await callApi('task_queue_move', { move, ids: [...ids], queueVersion: queueVersion.value })
+    if (!result.ok) return ElMessage.warning(result.message || '调整顺序失败')
+    if (key === JSON.stringify(filters())) {
+      page.value = Math.ceil(result.data.position / pageSize.value)
+      const end = result.data.position + result.data.count - 1
+      ElMessage.success(result.data.count > 1 ? '已移至第 ' + result.data.position + ' 至 ' + end + ' 位' : '已移至第 ' + result.data.position + ' 位')
+    }
+  } catch (error) {
+    ElMessage.error(error.message || '调整顺序失败')
+  } finally {
+    await refreshTasks()
+    moving.value = false
+  }
 }
 const toggleQueue = async () => {
-  const result = await callApi(queuePaused.value ? 'task_queue_resume' : 'task_queue_pause')
-  if (result.ok) {
-    queuePaused.value = !queuePaused.value
+  try {
+    const result = await callApi(queuePaused.value ? 'task_queue_resume' : 'task_queue_pause')
+    if (!result.ok) return ElMessage.error(result.message || '操作失败')
+    queuePaused.value = Boolean(result.data.paused)
     ElMessage.success(result.message)
     await refreshTasks()
-  } else ElMessage.error(result.message || '操作失败')
+  } catch (error) {
+    ElMessage.error(error.message || '操作失败')
+  }
 }
 const openCleanup = () => {
-  cleanupForm.scope = selectedIds.value.length ? 'selected' : filteredTasks.value.length < tasks.value.length ? 'filtered' : 'all'
+  cancelEdit()
+  cleanupForm.scope = selectedIds.value.length ? 'selected' : filteredTasks.value.length < allRecords.value.length ? 'filtered' : 'all'
   cleanupVisible.value = true
 }
 const cleanupPayload = (dryRun = false) => {
-  const payload = { statuses: cleanupForm.statuses, dryRun }
-  if (cleanupForm.scope !== 'all') payload.ids = cleanupCandidates.value.map((task) => task.id)
+  const payload = { statuses: [...cleanupForm.statuses], dryRun, ids: cleanupCandidates.value.map((task) => task.id) }
   if (cleanupForm.olderThanDays > 0) payload.before = (Date.now() - cleanupForm.olderThanDays * 24 * 60 * 60 * 1000) / 1000
   return payload
 }
@@ -250,12 +401,14 @@ const clearTasks = async () => {
   if (!cleanupCandidates.value.length) return ElMessage.warning('当前条件下没有可清理记录')
   cleanupLoading.value = true
   try {
-    const preview = await callApi('task_clear', cleanupPayload(true))
+    const requested = cleanupPayload(true)
+    const preview = await callApi('task_clear', requested)
     if (!preview.ok) return ElMessage.error(preview.message || '无法生成清理预览')
     const count = Number(preview.data.removableCount || 0)
     if (!count) return ElMessage.warning('后端确认没有可清理记录')
-    await ElMessageBox.confirm(`将永久移除 ${count} 条本地任务历史；活动任务不会受影响。建议先导出留档。`, '确认清理任务历史', { confirmButtonText: `清理 ${count} 条`, cancelButtonText: '返回', type: 'warning' })
-    const response = await callApi('task_clear', cleanupPayload(false))
+    if (preview.data.removableIds?.length !== count) return ElMessage.error('无法确认清理清单，请刷新后重试')
+    await ElMessageBox.confirm(`将永久移除 ${count} 条本地任务历史。活动任务和已生成的文件会保留。`, '确认清理任务历史', { confirmButtonText: `清理 ${count} 条`, cancelButtonText: '返回', type: 'warning' })
+    const response = await callApi('task_clear', { ...requested, ids: preview.data.removableIds, dryRun: false })
     if (!response.ok) return ElMessage.error(response.message || '清理失败')
     removeTasksByIds(response.data.removedIds || [])
     selectedIds.value = selectedIds.value.filter((id) => !(response.data.removedIds || []).includes(id))
@@ -269,57 +422,31 @@ const clearTasks = async () => {
     cleanupLoading.value = false
   }
 }
-const downloadText = (content, type, extension) => {
-  const blob = new Blob([content], { type })
-  const link = document.createElement('a')
-  link.href = URL.createObjectURL(blob)
-  link.download = `ppx-tasks-${new Date().toISOString().slice(0, 10)}.${extension}`
-  link.click()
-  URL.revokeObjectURL(link.href)
+const editFailedItems = async (task) => {
+  const current = () => pagedTasks.value.some((row) => row.id === task.id && row.status === task.status && !row.retriedBy && !row.latestRetryId)
+  const res = await recover(task, undefined, current)
+  if (res.canceled) return
+  if (res.ok) ElMessage.success(res.message)
+  else ElMessage.warning(res.message)
 }
-const editFailedItems = (task) => {
-  const res = recoverFailedTaskToDraft(task)
-  if (res.ok) {
-    ElMessage.success(`已带入 ${res.count} 个失败文件与原参数，修改参数后即可重新运行`)
-  } else {
-    openTask(task)
+const exportTasks = async (format) => {
+  if (!exportable.value) return
+  const scope = selectedIds.value.length ? 'selected' : 'filtered'
+  const ids = (scope === 'selected' ? selectedTasks.value : filteredTasks.value).map((task) => task.id)
+  const options = { ids, format, filters: { scope, status: statusFilter.value, tool: toolFilter.value, query: query.value, taskId: focusedId.value } }
+  exporting.value = true
+  try {
+    const outputDir = await callApiRaw('system_pySelectDirDialog', '')
+    if (!outputDir) return
+    const response = await callApi('task_export', { ...options, outputDir })
+    if (!response.ok) throw new Error(response.message)
+    lastExport.value = response.data
+    ElMessage.success('已导出 ' + response.data.taskCount + ' 条任务记录')
+  } catch (error) {
+    ElMessage.error(error.message || '导出任务记录失败')
+  } finally {
+    exporting.value = false
   }
-}
-const csvCell = (value) => {
-  const raw = String(value ?? '')
-  const safe = /^[=+\-@]/.test(raw) ? `'${raw}` : raw
-  return `"${safe.replaceAll('"', '""')}"`
-}
-const exportTasks = (format) => {
-  const exported = selectedIds.value.length ? selectedTasks.value : filteredTasks.value
-  if (!exported.length) return ElMessage.warning('没有可导出的任务')
-  if (format === 'csv-items') {
-    const headers = ['任务ID', '任务名称', '方法', '任务状态', '输入项', '逐项状态', '失败原因或说明', '确认输出路径', '开始时间']
-    const rows = []
-    for (const task of exported) {
-      const startIso = task.startedAt ? new Date(task.startedAt).toISOString() : ''
-      const items = task.itemResults?.length ? task.itemResults : task.result?.itemResults || []
-      if (items.length) {
-        for (const item of items) {
-          rows.push([task.id, task.label, task.method, task.status, item.input || '', item.status || '', item.message || '', (item.outputs || []).map((o) => o.path || o).join(' | '), startIso])
-        }
-      } else {
-        rows.push([task.id, task.label, task.method, task.status, (task.inputOrigins || []).map((o) => o.inputPath).join(' | '), task.status, task.message || '', (task.outputs || []).map((o) => o.path).join(' | '), startIso])
-      }
-    }
-    downloadText(`\ufeff${[headers, ...rows].map((row) => row.map(csvCell).join(',')).join('\n')}`, 'text/csv;charset=utf-8', 'items.csv')
-    ElMessage.success(`已导出 ${rows.length} 条逐文件核对明细`)
-    return
-  }
-  if (format === 'csv') {
-    const headers = ['任务ID', '名称', '方法', '状态', '开始时间', '耗时秒', '消息', '输出路径', '重试来源任务ID', '接力来源任务ID', '接力来源文件']
-    const rows = exported.map((task) => [task.id, task.label, task.method, task.status, task.startedAt ? new Date(task.startedAt).toISOString() : '', task.startedAt && task.endedAt ? Math.max(0, (task.endedAt - task.startedAt) / 1000).toFixed(2) : '', task.message, (task.outputs || []).map((item) => item.path).join(' | '), task.retryOf || '', (task.inputOrigins || []).map((item) => item.sourceTaskId).join(' | '), (task.inputOrigins || []).map((item) => item.inputPath).join(' | ')])
-    downloadText(`\ufeff${[headers, ...rows].map((row) => row.map(csvCell).join(',')).join('\n')}`, 'text/csv;charset=utf-8', 'csv')
-  } else {
-    const payload = { exportedAt: new Date().toISOString(), schemaVersion: 2, filters: { query: query.value, status: statusFilter.value, tool: toolFilter.value }, stats: taskStats.value, tasks: exported }
-    downloadText(JSON.stringify(payload, null, 2), 'application/json;charset=utf-8', 'json')
-  }
-  ElMessage.success(`已导出 ${exported.length} 条任务记录`)
 }
 </script>
 
@@ -329,17 +456,18 @@ const exportTasks = (format) => {
       <div>
         <span class="eyebrow">处理记录</span>
         <h1>任务中心</h1>
-        <p>队列、失败原因和输出文件都保存在本机；趋势与成功率统计帮你了解处理是否稳定。</p>
+        <p>查看排队进度、核对文件或修正失败项。</p>
       </div>
       <div class="head-actions">
+        <el-button v-if="queueView || waitingCount > 1" :disabled="moving" @click="resetFilters(queueView ? 'all' : 'queued')">{{ queueView ? '全部任务' : '排队顺序 · ' + waitingCount }}</el-button>
         <el-button :type="queuePaused ? 'success' : 'warning'" plain @click="toggleQueue"
           ><el-icon><VideoPlay v-if="queuePaused" /><VideoPause v-else /></el-icon>{{ queuePaused ? '继续队列' : '暂停队列' }}</el-button
         >
         <el-button :loading="refreshing" @click="refreshTasks(true)"
           ><el-icon><RefreshRight /></el-icon>刷新</el-button
         >
-        <el-dropdown :disabled="!filteredTasks.length" @command="exportTasks">
-          <el-button :disabled="!filteredTasks.length"
+        <el-dropdown :disabled="!exportable" @command="exportTasks">
+          <el-button :disabled="!exportable" :loading="exporting"
             ><el-icon><Download /></el-icon>导出{{ selectedIds.length ? `已选 ${selectedIds.length} 条` : '当前结果' }}</el-button
           >
           <template #dropdown>
@@ -350,18 +478,25 @@ const exportTasks = (format) => {
             </el-dropdown-menu>
           </template>
         </el-dropdown>
-        <el-button :disabled="!tasks.length" @click="openCleanup">清理</el-button>
+        <el-button :disabled="!allRecords.length || !scopeReady" @click="openCleanup">清理</el-button>
       </div>
     </header>
 
-    <section class="stats" aria-label="任务统计">
-      <div class="stat-card">
+    <el-alert v-if="refreshError" type="warning" show-icon :closable="false" :title="refreshError" description="记录可能有延迟，请刷新后再导出或清理。" />
+    <div v-if="lastExport" class="export-note" role="status">
+      <span :title="lastExport.output">已导出 {{ lastExport.taskCount }} 个任务，共 {{ lastExport.rowCount }} 条记录 · {{ lastExport.output }}</span>
+      <el-button text size="small" @click="revealAsset({ path: lastExport.output })">定位文件</el-button>
+      <el-button text size="small" @click="lastExport = null">关闭</el-button>
+    </div>
+
+    <section v-if="!focusedId" class="stats" aria-label="任务统计">
+      <button type="button" class="stat-card" @click="resetFilters('active')">
         <el-icon><Loading /></el-icon>
         <div>
           <b>{{ taskStats.active }}</b
           ><span>排队或处理中</span>
         </div>
-      </div>
+      </button>
       <div class="stat-card success">
         <el-icon><CircleCheck /></el-icon>
         <div>
@@ -375,20 +510,20 @@ const exportTasks = (format) => {
           ><span>平均处理耗时</span>
         </div>
       </div>
-      <div class="stat-card danger">
+      <button type="button" class="stat-card danger" @click="resetFilters('attention')">
         <el-icon><WarningFilled /></el-icon>
         <div>
           <b>{{ taskStats.attention }}</b
           ><span>需要关注</span>
         </div>
-      </div>
+      </button>
     </section>
 
-    <section v-if="tasks.length" class="insights" aria-label="近七天任务洞察">
+    <section v-if="showInsights && !focusedId && allRecords.length" class="insights" aria-label="近七天任务洞察">
       <article class="insight-card trend-card">
         <header>
           <div>
-            <strong>近 7 天处理趋势</strong><span>共 {{ outputCount }} 个输出文件</span>
+            <strong>近 7 天处理趋势</strong><span>历史累计 {{ outputCount }} 个文件结果</span>
           </div>
           <el-tag effect="plain">本地统计</el-tag>
         </header>
@@ -422,25 +557,37 @@ const exportTasks = (format) => {
       </article>
     </section>
 
-    <section class="filters">
-      <el-input v-model="query" clearable placeholder="搜索任务、输出路径或错误信息"
+    <div v-if="focusedId" class="focus-note">
+      <span>正在查看首页选中的任务</span>
+      <el-button type="primary" text size="small" @click="resetFilters()">返回全部任务</el-button>
+    </div>
+    <section v-else class="filters">
+      <el-input v-model="query" clearable placeholder="搜索任务名称、输入输出路径或错误"
         ><template #prefix
           ><el-icon><Search /></el-icon></template
       ></el-input>
-      <el-select v-model="statusFilter" style="width: 150px"><el-option label="全部状态" value="all" /><el-option v-for="(meta, key) in statusMeta" :key="key" :label="meta.label" :value="key" /></el-select>
+      <el-select v-model="statusFilter" style="width: 150px"><el-option label="全部状态" value="all" /><el-option label="排队或处理中" value="active" /><el-option label="需要关注" value="attention" /><el-option v-for="(meta, key) in statusMeta" :key="key" :label="meta.label" :value="key" /></el-select>
       <el-select v-model="toolFilter" style="width: 170px"><el-option label="全部工具" value="all" /><el-option v-for="item in toolOptions" :key="item.value" :label="item.label" :value="item.value" /></el-select>
     </section>
 
+    <p v-if="queueView && waitingCount > 1" class="queue-note">按实际执行顺序排列。成组移动保留组内顺序，正在运行的任务不受影响。</p>
     <section class="batch-bar">
       <el-checkbox :model-value="allVisibleSelected" @change="toggleVisibleSelection">选择本页</el-checkbox>
-      <span>已选 {{ selectedIds.length }} 项</span>
-      <el-button size="small" :disabled="!selectedActive.length" @click="runBatchAction('cancel')">批量取消（{{ selectedActive.length }}）</el-button>
-      <el-button size="small" type="primary" plain :disabled="!selectedRetryable.length" @click="runBatchAction('retry')">批量重试（{{ selectedRetryable.length }}）</el-button>
+      <span>已选 {{ selectedIds.length }} / {{ filteredTasks.length }} 项</span>
+      <el-button v-if="!focusedId && filteredTasks.length > pagedTasks.length" size="small" text :disabled="!scopeReady || executingBatch" @click="selectedIds = filteredTasks.map((task) => task.id)">全选匹配任务</el-button>
+      <template v-if="queueView && selectedIds.length > 1 && selectedIds.length < waitingCount">
+        <el-button size="small" :disabled="!canMove" @click="moveInQueue('first', selectedIds)">移到队首</el-button>
+        <el-button size="small" :disabled="!canMove" @click="moveInQueue('last', selectedIds)">移到队尾</el-button>
+      </template>
+      <el-button size="small" :disabled="executingBatch || moving || !scopeReady || !selectedActive.length" @click="runBatchAction('cancel')">批量取消（{{ selectedActive.length }}）</el-button>
+      <el-button v-if="!queueView" size="small" type="primary" plain :disabled="executingBatch || retrying.size > 0 || !scopeReady || !selectedRetryable.length" @click="runBatchAction('retry')">批量重试（{{ selectedRetryable.length }}）</el-button>
+      <span v-if="executingBatch" role="status">{{ batchProgress }}</span>
       <el-button v-if="selectedIds.length" size="small" text @click="selectedIds = []">取消选择</el-button>
+      <el-button v-if="!focusedId && allRecords.length" size="small" text :aria-expanded="showInsights" @click="showInsights = !showInsights">{{ showInsights ? '收起趋势' : '查看趋势' }}</el-button>
     </section>
 
     <section class="task-list" aria-live="polite">
-      <el-empty v-if="!pagedTasks.length" :description="tasks.length ? '没有符合筛选条件的任务' : '完成一次文件处理后，任务会显示在这里'"><el-button type="primary" @click="emit('open', 'home')">返回首页选择任务</el-button></el-empty>
+      <el-empty v-if="!pagedTasks.length" :description="tasks.length ? '没有符合筛选条件的任务' : '完成一次文件处理后，任务会显示在这里'"><el-button v-if="allRecords.length" type="primary" @click="resetFilters()">清除筛选</el-button><el-button v-else type="primary" @click="emit('open', 'home')">返回首页选择任务</el-button></el-empty>
       <article v-for="task in pagedTasks" v-else :key="task.id" class="task-card" :class="{ selected: selectedIds.includes(task.id) }">
         <el-checkbox :model-value="selectedIds.includes(task.id)" :aria-label="`选择任务 ${task.label}`" @change="toggleTaskSelection(task, $event)" />
         <div class="status-icon" :class="task.status">
@@ -450,14 +597,25 @@ const exportTasks = (format) => {
           <div class="task-title-row">
             <h3>{{ task.label }}</h3>
             <el-tag :type="statusMeta[task.status]?.type || 'info'" effect="plain" size="small">{{ statusMeta[task.status]?.label || task.status }}</el-tag>
+            <span v-if="task.status === 'queued' && task.queuePosition" class="position">第 {{ task.queuePosition }} / {{ waitingCount }} 位</span>
           </div>
-          <p class="task-meta">{{ toolById(task.tool)?.name || task.tool }} · {{ featureById(task.tool, task.feature)?.label || task.feature }} · {{ formatTime(task.startedAt) }} · {{ duration(task) }}</p>
-          <p class="task-message">{{ task.message }}</p>
+          <p class="task-meta">{{ taskLocation(task) }} · {{ formatTime(task.startedAt) }} · {{ duration(task) }}</p>
+          <p v-if="task.status === 'queued' && task.queueExample" class="task-message waiting-source" :title="task.queueExample">{{ task.queueFileCount > 1 ? task.queueFileCount + ' 个输入文件，含 ' : '' }}{{ task.queueExample }}</p>
+          <p v-else class="task-message">{{ task.message }}</p>
+          <div v-if="queueView && task.status === 'queued' && task.queuePosition && waitingCount > 1" class="reorder-actions">
+            <el-button-group size="small">
+              <el-button :disabled="!canMove || task.queuePosition <= 1" @click="moveInQueue('first', [task.id])">移到队首</el-button>
+              <el-button :disabled="!canMove || task.queuePosition <= 1" @click="moveInQueue('up', [task.id])">上移</el-button>
+              <el-button :disabled="!canMove || task.queuePosition >= waitingCount" @click="moveInQueue('down', [task.id])">下移</el-button>
+              <el-button :disabled="!canMove || task.queuePosition >= waitingCount" @click="moveInQueue('last', [task.id])">移到队尾</el-button>
+            </el-button-group>
+          </div>
+          <el-alert v-if="task.persistenceWarning" type="warning" :title="task.persistenceWarning" :closable="false" />
           <small v-if="task.total && ['queued', 'running', 'canceling'].includes(task.status)">已处理 {{ task.current || 0 }} / {{ task.total }}</small>
-          <TaskItemResults :task="task" />
-          <TaskOrigins :task="task" />
+          <TaskItemResults :task="task" @inspect="cancelEdit" />
+          <TaskOrigins :task="task" @inspect="cancelEdit" />
           <el-alert v-if="task.diagnosis" class="task-diagnosis" :title="task.diagnosis.title" :description="task.diagnosis.suggestion" :type="task.diagnosis.category === 'canceled' ? 'info' : 'warning'" :closable="false" show-icon />
-          <el-progress v-if="['queued', 'running', 'canceling'].includes(task.status)" :percentage="task.progress === null ? 100 : Number(task.progress || 0)" :indeterminate="task.progress === null" :stroke-width="5" :show-text="false" class="task-progress" />
+          <el-progress v-if="['running', 'canceling'].includes(task.status)" :percentage="task.progress === null ? 100 : Number(task.progress || 0)" :indeterminate="task.progress === null" :stroke-width="5" :show-text="false" class="task-progress" />
           <div v-if="task.outputs?.length" class="task-assets">
             <div v-for="asset in task.outputs.slice(0, 4)" :key="asset.path" class="asset-row">
               <el-icon><FolderOpened /></el-icon>
@@ -470,25 +628,27 @@ const exportTasks = (format) => {
                 ><el-icon><CopyDocument /></el-icon>复制路径</el-button
               >
             </div>
-            <ResultActions :assets="task.outputs" :source-task-id="task.id" />
+            <ResultActions :assets="task.outputs" :source-task-id="task.id" @inspect="cancelEdit" />
           </div>
         </div>
         <div class="task-actions">
-          <el-button v-if="['queued', 'running', 'canceling'].includes(task.status)" text type="danger" @click="cancelTask(task)">取消</el-button>
-          <el-button v-else-if="['partial', 'failed', 'interrupted', 'canceled'].includes(task.status) && task.retryable !== false" text type="primary" @click="retryTask(task)"
+          <el-button v-if="['queued', 'running', 'canceling'].includes(task.status)" :disabled="moving || executingBatch" text type="danger" @click="cancelTask(task)">取消</el-button>
+          <el-button v-else-if="task.latestRetryId" text type="primary" @click="focusTask(task.latestRetryId)">查看最新重试</el-button>
+          <el-button v-else-if="['partial', 'failed', 'interrupted', 'canceled'].includes(task.status) && task.retryable !== false" text type="primary" :loading="retrying.has(task.id)" :disabled="executingBatch" @click="retryTask(task)"
             ><el-icon><RefreshRight /></el-icon>重试</el-button
           >
-          <el-button v-if="['partial', 'failed'].includes(task.status) && extractFailedTaskFiles(task).length" text type="warning" @click="editFailedItems(task)">带失败项修正</el-button>
+          <el-button v-if="editingTask?.id === task.id" text @click="cancelEdit">核对中，取消带入</el-button>
+          <el-button v-else-if="['partial', 'failed'].includes(task.status) && extractFailedTaskFiles(task).length" text type="warning" @click="editFailedItems(task)">带失败项修正</el-button>
           <el-button text @click="openTask(task)"
-            ><el-icon><RefreshRight /></el-icon>打开工具</el-button
+            ><el-icon><RefreshRight /></el-icon>{{ webResult(task) ? '核对并导出记录' : '打开工具' }}</el-button
           >
         </div>
       </article>
     </section>
-    <div v-if="(serverRecords ? serverTotal : filteredTasks.length) > pageSize" class="pagination-wrap">
-      <el-pagination v-model:current-page="page" v-model:page-size="pageSize" background layout="total, sizes, prev, pager, next" :page-sizes="[10, 20, 50, 100]" :total="serverRecords ? serverTotal : filteredTasks.length" />
+    <div v-if="filteredTasks.length > pageSize" class="pagination-wrap">
+      <el-pagination v-model:current-page="page" v-model:page-size="pageSize" background layout="total, sizes, prev, pager, next" :page-sizes="[10, 20, 50, 100]" :total="filteredTasks.length" />
     </div>
-    <el-alert v-if="queuePaused" title="队列已暂停：新任务暂不启动，正在处理的任务会继续；需要停止当前任务时请点击取消。" type="info" :closable="false" />
+    <el-alert v-if="queuePaused" title="队列已暂停，当前任务会继续处理。如需停止当前任务，请点击取消。" type="info" :closable="false" />
 
     <el-dialog v-model="cleanupVisible" title="可控历史清理" width="min(560px, 92vw)" destroy-on-close>
       <el-alert title="清理只影响本机任务历史，不会删除已生成的输出文件。建议清理前先导出 JSON 留档。" type="warning" :closable="false" show-icon />
@@ -526,10 +686,39 @@ const exportTasks = (format) => {
 </template>
 
 <style scoped>
+.focus-note,
+.export-note {
+  display: flex;
+  max-width: 1080px;
+  margin: 0 auto 14px;
+  padding: 10px 14px;
+  gap: 10px;
+  align-items: center;
+  background: var(--ppx-bg-active);
+  border-radius: var(--ppx-radius-sm);
+  font-size: 13px;
+  color: var(--ppx-text-primary);
+}
+.focus-note span,
+.export-note span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+button.stat-card {
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+button.stat-card:hover {
+  border-color: var(--accent);
+}
 .task-page {
   height: 100%;
   overflow-y: auto;
-  padding: 32px clamp(22px, 4vw, 46px) 48px;
+  padding: 22px clamp(16px, 3vw, 36px) 48px;
   box-sizing: border-box;
 }
 .page-head {
@@ -708,6 +897,25 @@ h1 {
 .filters .el-input {
   flex: 1;
 }
+.queue-note {
+  max-width: 1080px;
+  margin: 0 auto 8px;
+  color: var(--ppx-text-secondary);
+  font-size: 13px;
+}
+.reorder-actions {
+  margin-top: 10px;
+}
+.waiting-source {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.position {
+  color: var(--accent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 .batch-bar {
   max-width: 1080px;
   min-height: 36px;
@@ -771,6 +979,7 @@ h1 {
 }
 .task-title-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
 }
@@ -810,7 +1019,7 @@ h1 {
   gap: 6px;
   padding: 5px 8px;
   border-radius: 8px;
-  background: var(--ppx-bg-soft);
+  background: var(--ppx-bg-base);
   color: var(--accent);
 }
 .asset-path {
@@ -851,7 +1060,7 @@ h1 {
   gap: 8px;
   padding: 13px 16px;
   border-radius: 10px;
-  background: var(--ppx-bg-soft);
+  background: var(--ppx-bg-base);
   color: var(--ppx-text-muted);
 }
 .cleanup-preview strong {
@@ -872,7 +1081,7 @@ h1 {
     justify-content: flex-start;
   }
   .stats {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .insights {
     grid-template-columns: 1fr;

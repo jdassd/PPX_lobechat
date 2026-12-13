@@ -36,6 +36,9 @@ from pathlib import Path
 import webview
 
 from api.api import API
+from api.core.desktop_instance import DesktopInstance
+from api.core.restore_access import hold_desktop_use
+from api.system.file_drop import attach_file_drop
 from api.system.window_geometry import (
     apply_windows_maximized_bounds,
     apply_windows_startup_geometry,
@@ -49,15 +52,8 @@ from api.system.window_geometry import (
 from pyapp.config.config import Config
 from pyapp.db.db import DB
 
-cfg = Config()    # 配置
-db = DB()    # 数据库类
-api = API()    # 本地接口
-
-cfg.init()
-_restore_result = api.maintenance_apply_pending_restore()
-Config.startupRestoreResult = _restore_result
-if _restore_result.get('code') != 0:
-    print(f'[Restore] {_restore_result.get("msg", "恢复失败，已保留恢复记录")}')
+db = None
+api = None
 
 # 创建窗口前不能读取 webview.screens：pywebview 会据此初始化默认 GUI，
 # 使 --cef 之后的 gui='cef' 失效。先使用稳定的初始尺寸，窗口显示后再适配屏幕。
@@ -81,21 +77,26 @@ def on_shown():
         print(f'[Startup] 启动自动化服务失败: {err}')
 
 
-def on_loaded():
-    pass
-
-
 def on_closing(window=None):
-    # print('程序关闭')
+    # pywebview asks for confirmation after the closing event. At this point
+    # Cancel must still leave the queue, scheduler and launch listener intact.
     if window is not None:
-        startup_show_timer = getattr(window, '_ppx_startup_show_timer', None)
-        if startup_show_timer is not None:
-            startup_show_timer.cancel()
+        window.confirm_close = api._needs_exit_confirmation()
         _save_window_state(window)
+
+
+def on_closed(window):
+    startup_show_timer = getattr(window, '_ppx_startup_show_timer', None)
+    if startup_show_timer is not None:
+        startup_show_timer.cancel()
     try:
         api.workflow_stop()
     except Exception as err:
         print(f'[Shutdown] 停止自动化服务失败: {err}')
+    try:
+        api.webauto_pick_cancel()
+    except Exception as err:
+        print(f'[Shutdown] 停止网页采集失败: {err}')
     try:
         api.task_shutdown()
     except Exception as err:
@@ -237,18 +238,31 @@ def _resize_window_for_primary_screen(window, restored=False):
             return
         screen = screens[0]
         if restored:
-            visible = any(
-                window.x < item.x + item.width
-                and window.x + window.width > item.x
-                and window.y < item.y + item.height
-                and window.y + window.height > item.y
-                for item in screens
+            # Cocoa reports screen frames from the lower left. Its window
+            # positions (like GTK and Qt) use a top-left coordinate system.
+            areas = [
+                {
+                    'x': item.x,
+                    'y': screen.height - item.y - item.height if Config.appIsMacOS else item.y,
+                    'width': item.width, 'height': item.height, 'primary': index == 0,
+                }
+                for index, item in enumerate(screens)
+            ]
+            current = {'x': window.x, 'y': window.y, 'width': window.width, 'height': window.height}
+            saved = {key: getattr(window, 'initial_' + key, value) for key, value in current.items()}
+            bounds = calculate_window_geometry(
+                areas, saved_state=saved, min_size=(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
             )
-            if not visible:
-                window.move(
-                    int(screen.x + max(0, screen.width - window.width) / 2),
-                    int(screen.y + max(0, screen.height - window.height) / 2),
-                )
+            resized = (bounds['width'], bounds['height']) != (current['width'], current['height'])
+            if resized:
+                window.resize(bounds['width'], bounds['height'])
+            if resized or (bounds['x'], bounds['y']) != (current['x'], current['y']):
+                x, y = bounds['x'], bounds['y']
+                # GTK's move() adds monitor zero's origin. Its get_position()
+                # returns absolute coordinates, which are also what we saved.
+                if getattr(getattr(window, 'gui', None), 'renderer', '') == 'gtkwebkit2':
+                    x, y = x - screen.x, y - screen.y
+                window.move(x, y)
         else:
             width = max(MIN_WINDOW_WIDTH, int(screen.width * 2 / 3))
             height = max(MIN_WINDOW_HEIGHT, int(screen.height * 4 / 5))
@@ -339,7 +353,21 @@ def _resolve_dev_server(base_port: int, timeout: float = 25.0, span: int = 16):
 
 
 def WebViewApp(ifDev=False, ifCef=False, open_files=None):
-    global _window_state_restored, _window_coordinate_scale
+    global _window_state_restored, _window_coordinate_scale, db, api
+
+    Config().init()
+    desktop = DesktopInstance(Config.appDataDir)
+    if not desktop.start_or_forward(open_files):
+        return
+    # Only the profile owner may load a queue, schedule workflows or mark
+    # interrupted tasks. Workers use their separate entry point above.
+    api = API(desktop)
+    restore_result = api.maintenance_apply_pending_restore()
+    hold_desktop_use(Config.appDataDir)
+    Config.startupRestoreResult = restore_result
+    if restore_result.get('code') != 0:
+        print(f'[Restore] {restore_result.get("msg", "恢复失败，已保留恢复记录")}')
+    db = DB()
 
     # 在任何 pywebview GUI 相关访问前确定后端，尤其不能让 --cef 被默认 GUI 抢先初始化。
     guiCEF = 'cef' if ifCef else None
@@ -367,15 +395,12 @@ def WebViewApp(ifDev=False, ifCef=False, open_files=None):
         # 修复某些情况下，打包后软件打开白屏的问题
         mimetypes.add_type('application/javascript', '.js')
 
-    launch_files = []
-    for raw_path in open_files or []:
-        path = Path(str(raw_path)).expanduser().resolve()
-        if path.is_file():
-            launch_files.append(str(path))
-    if launch_files:
+    launch_params = {}
+    if restore_result.get('preferencesReady'):
+        launch_params['restorePreferences'] = '1'
+    if launch_params:
         separator = '&' if '?' in template else '?'
-        query = urllib.parse.urlencode({'openFiles': json.dumps(launch_files, ensure_ascii=False)})
-        template = f'{template}{separator}{query}'
+        template = f'{template}{separator}{urllib.parse.urlencode(launch_params)}'
 
     _window_coordinate_scale = (
         get_windows_scale_factor()
@@ -408,6 +433,10 @@ def WebViewApp(ifDev=False, ifCef=False, open_files=None):
         resizable=True,
         easy_drag=False,
         hidden=Config.appSystem == 'Windows' and not ifCef,
+        localization={
+            'global.quitConfirmation': '仍有任务未结束或修改未保存。退出会中断剩余工作，未保存的修改将丢失。确定退出吗？',
+            'global.quit': '退出', 'global.cancel': '取消',
+        },
     )
     if Config.appSystem == 'Windows' and not ifCef:
         window._ppx_startup_geometry = geometry
@@ -433,10 +462,24 @@ def WebViewApp(ifDev=False, ifCef=False, open_files=None):
         finally:
             startup_geometry_ready.set()
 
+    shutdown_lock = threading.Lock()
+    shutdown_done = False
+
+    def release_services():
+        nonlocal shutdown_done
+        with shutdown_lock:
+            if shutdown_done:
+                return
+            shutdown_done = True
+            desktop.stop()
+            on_closed(window)
+
     # 绑定事件
     window.events.shown += prepare_startup_window
-    window.events.loaded += on_loaded
+    window.events.loaded += lambda: desktop.listen(window)
+    window.events.loaded += lambda: attach_file_drop(window)
     window.events.closing += lambda: on_closing(window)
+    window.events.closed += release_services
 
     startup_show_lock = threading.Lock()
     startup_shown = False
@@ -467,6 +510,7 @@ def WebViewApp(ifDev=False, ifCef=False, open_files=None):
     try:
         webview.start(debug=Config.devEnv, http_server=True, gui=guiCEF)
     finally:
+        release_services()
         _cancel_dev_shutdown_watchdog()
 
 

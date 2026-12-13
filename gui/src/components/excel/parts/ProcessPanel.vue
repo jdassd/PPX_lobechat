@@ -7,7 +7,11 @@
     <el-form :model="process" label-width="120px">
       <el-form-item label="主 Excel">
         <div class="input-block">
-          <div class="field-row"><el-button @click="selectExcel('processInput')">选择 / 接收主 Excel</el-button><el-button v-if="preview.file" text type="danger" @click="clearInput">移除主文件</el-button></div>
+          <div class="field-row">
+            <el-button @click="selectExcel('processInput')">选择 / 接收主 Excel</el-button>
+            <el-button v-if="preview.file" :loading="loading" @click="loadPreview">重新读取工作表</el-button>
+            <el-button v-if="preview.file" text type="danger" @click="clearInput">移除主文件</el-button>
+          </div>
           <span v-if="preview.file" class="input-path">{{ preview.file.path }}</span>
           <span v-else class="input-note">可接收上一步结果；接收只替换主文件，不自动执行。</span>
         </div>
@@ -15,24 +19,14 @@
       <el-form-item v-if="preview.sheets.length" label="工作表"
         ><el-select v-model="preview.sheet" style="width: 220px"><el-option v-for="sheet in preview.sheets" :key="sheet" :value="sheet" :label="sheet" /></el-select
       ></el-form-item>
-      <el-form-item v-if="preview.file && !schemaFields.length"><el-button :loading="loading" @click="loadPreview">重新读取工作表</el-button></el-form-item>
       <slot />
       <el-form-item label="按列分组">
-        <el-select v-model="process.groupBy" placeholder="可选" clearable style="width: 220px">
+        <el-select :model-value="process.groupBy" placeholder="可选" clearable style="width: 220px" @update:model-value="process.groupBy = $event || ''">
           <el-option v-for="field in schemaFields" :key="field" :label="field" :value="field" />
         </el-select>
       </el-form-item>
-      <el-form-item label="排序字段">
-        <div class="field-row">
-          <el-select v-model="process.sortBy" placeholder="可选" clearable style="width: 220px">
-            <el-option v-for="field in schemaFields" :key="field" :label="field" :value="field" />
-          </el-select>
-          <el-radio-group v-model="process.sortOrder" size="small">
-            <el-radio-button label="asc">升序</el-radio-button>
-            <el-radio-button label="desc">降序</el-radio-button>
-          </el-radio-group>
-        </div>
-      </el-form-item>
+      <SortOptions :rules="process" :fields="schemaFields" />
+      <el-alert v-if="issue" class="issue" type="warning" :title="issue" :closable="false" />
       <el-form-item label="输出目录">
         <div class="field-row">
           <el-input v-model="process.outputDir" placeholder="留空则自动创建" readonly />
@@ -53,34 +47,22 @@
         <div class="subpanel-head">
           <div>
             <h5>附加分表</h5>
-            <p>支持在主表前批量合并多个分表，再进入分组流程</p>
+            <p>按列表顺序追加到主表之后。可展开分表设置表头行和字段对应。</p>
           </div>
           <div class="field-row">
             <el-button size="small" :disabled="!preview.file" @click="selectExcel('processMerge', true)">添加分表</el-button>
             <el-button size="small" text type="danger" :disabled="!process.mergeFiles.length" @click="clearList('processMerge')"> 清空 </el-button>
           </div>
         </div>
-        <el-table v-if="process.mergeFiles.length" :data="process.mergeFiles" size="small" border>
-          <el-table-column type="index" width="50" label="#" />
-          <el-table-column prop="filename" label="文件名" />
-          <el-table-column label="工作表" width="220">
-            <template #default="scope">
-              <el-input v-model="scope.row.sheet" size="small" placeholder="留空使用默认工作表" />
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="80">
-            <template #default="scope">
-              <el-button link type="danger" @click="removeFile('processMerge', scope.$index)">移除</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
+        <SourceTables v-if="process.mergeFiles.length" :tables="process.mergeFiles" :fields="schemaFields" :load-columns="loadTableColumns" :default-header="defaultHeader" @remove="removeFile('processMerge', $event)" @move="(index, delta) => moveFile('processMerge', index, delta)" />
         <el-empty v-else description="尚未添加分表" />
       </el-collapse-item>
     </el-collapse>
+    <el-alert v-if="sourceIssue" class="issue" type="warning" :title="sourceIssue" :closable="false" />
 
     <slot name="comparison" />
     <div class="actions">
-      <el-button type="primary" :disabled="!preview.file || !schemaFields.length" :loading="loading" @click="runProcess">执行处理</el-button>
+      <el-button type="primary" :disabled="!preview.file || !schemaFields.length || !!issue || !!sourceIssue" :loading="loading" @click="runProcess">执行处理</el-button>
     </div>
 
     <div v-if="process.summary" class="result-block">
@@ -94,11 +76,12 @@
         <el-descriptions-item label="分组列">
           {{ process.summary.groupBy || '未设置' }}
         </el-descriptions-item>
-        <el-descriptions-item label="排序列"> {{ process.summary.sortBy || '未设置' }}（{{ process.summary.sortOrder === 'desc' ? '降序' : '升序' }}） </el-descriptions-item>
+        <el-descriptions-item label="排序列">{{ sortSummary(process.summary) }}</el-descriptions-item>
         <el-descriptions-item label="分组数量">
           {{ process.summary.groupCount }}
         </el-descriptions-item>
       </el-descriptions>
+      <ResultActions :assets="process.resultAssets" />
 
       <div v-if="process.groups.length" class="group-table">
         <el-table :data="process.groups" size="small" border>
@@ -129,7 +112,17 @@
 </template>
 
 <script setup>
+import { sortSummary } from '../columnRules'
+import SortOptions from './SortOptions.vue'
+import SourceTables from './SourceTables.vue'
+import ResultActions from '../../shared/ResultActions.vue'
+
 defineProps({
+  issue: { type: String, default: '' },
+  sourceIssue: { type: String, default: '' },
+  loadTableColumns: { type: Function, required: true },
+  moveFile: { type: Function, required: true },
+  defaultHeader: { type: Number, default: 1 },
   preview: { type: Object, required: true },
   clearInput: { type: Function, required: true },
   loadPreview: { type: Function, required: true },
@@ -177,6 +170,9 @@ defineProps({
 </script>
 
 <style scoped>
+.issue {
+  margin-bottom: 14px;
+}
 .input-block {
   display: flex;
   flex-direction: column;

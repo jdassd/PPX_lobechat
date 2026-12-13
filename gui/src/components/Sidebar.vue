@@ -4,6 +4,7 @@ import { ArrowRight, List, SetUp } from '@element-plus/icons-vue'
 import { HOME } from '@/config/tools'
 import { useToolRegistry } from '@/composables/useToolRegistry'
 import { runningTasks } from '@/utils/taskCenter'
+import { pendingLaunchFiles } from '@/utils/workspace'
 
 defineProps({
   active: { type: String, default: 'home' },
@@ -16,9 +17,10 @@ const { groupedTools } = useToolRegistry()
 <template>
   <aside class="sidebar" :class="{ collapsed }" aria-label="主导航">
     <div class="top">
-      <button class="nav home" :class="{ on: active === 'home' }" :aria-current="active === 'home' ? 'page' : undefined" :aria-label="collapsed ? '首页' : undefined" @click="emit('select', 'home')">
+      <button class="nav home" :class="{ on: active === 'home' }" :aria-current="active === 'home' ? 'page' : undefined" :title="pendingLaunchFiles.length ? '首页清单 · ' + pendingLaunchFiles.length + ' 个文件' : '首页'" :aria-label="pendingLaunchFiles.length ? '首页清单，' + pendingLaunchFiles.length + ' 个文件' : '首页'" @click="emit('select', 'home')">
         <el-icon :size="18"><component :is="HOME.icon" /></el-icon>
         <span v-if="!collapsed">首页</span>
+        <span v-if="pendingLaunchFiles.length && !collapsed" class="nav-count" aria-hidden="true">{{ pendingLaunchFiles.length }}</span>
       </button>
     </div>
 

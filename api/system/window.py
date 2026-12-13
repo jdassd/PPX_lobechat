@@ -187,7 +187,13 @@ class WindowMixin():
 
         def _close():
             try:
-                if hasattr(window, 'destroy'):
+                native = getattr(window, 'native', None)
+                if Config.appIsMacOS and hasattr(native, 'performClose_'):
+                    # NSWindow.close skips windowShouldClose. Use the standard
+                    # close action so the same queue and draft checks apply.
+                    from PyObjCTools import AppHelper
+                    AppHelper.callAfter(native.performClose_, None)
+                elif hasattr(window, 'destroy'):
                     window.destroy()
                 elif hasattr(window, 'close'):
                     window.close()

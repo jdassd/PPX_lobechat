@@ -66,7 +66,9 @@ class _HostAccess:
 class API:
     """Desktop bridge. Each domain owns its helpers and mutable state."""
 
-    def __init__(self):
+    def __init__(self, desktop_instance=None):
+        self._desktop_instance = desktop_instance
+        self._editing = False
         self._services = {}
         for service_type in SERVICE_TYPES:
             bound_type = type(f'Hosted{service_type.__name__}', (_HostAccess, service_type), {})
@@ -74,6 +76,26 @@ class API:
             service._host = self
             self._services[service_type] = service
         self._services[CapabilitiesMixin]._wa_chromium_installed = self._services[WebAutoTool]._wa_chromium_installed
+        self._services[WorkflowMixin]._workflow_task_index = self._services[TaskMixin]._workflow_task_index
+        self._services[TaskMixin]._workflow_queue_args = self._services[WorkflowMixin]._workflow_queue_args
+
+    def system_setEditing(self, active=False):
+        """Keep only the presence of unsaved changes, never the editor contents."""
+        self._editing = active is True
+
+    def _needs_exit_confirmation(self):
+        # The native closing event runs on the GUI thread. Avoid acquiring
+        # worker locks or reading the database merely to decide on a prompt.
+        tasks = self._services[TaskMixin]
+        web = self._services[WebAutoTool]
+        return bool(self._editing or getattr(tasks, '_task_queue', None)
+                    or getattr(tasks, '_task_cancel_events', None)
+                    or getattr(web, '_wa_run', {}).get('running')
+                    or getattr(web, '_wa_install', {}).get('installing'))
+
+    def system_receiveLaunch(self, accepted=''):
+        """Read pending files from our own desktop process, once per launch."""
+        return self._desktop_instance.receive(accepted) if self._desktop_instance else {}
 
     def setWindow(self, window):
         """获取窗口实例"""

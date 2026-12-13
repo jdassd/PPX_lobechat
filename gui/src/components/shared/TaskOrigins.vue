@@ -1,12 +1,13 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { callApi } from '@/utils/pyapi'
 import { TASK_METHODS } from '@/utils/taskCenter'
-import { safeConfiguration } from '@/utils/workspace'
+import { pendingWorkflowId } from '@/utils/workspace'
 import ResultActions from './ResultActions.vue'
 
 const props = defineProps({ task: { type: Object, required: true } })
+const emit = defineEmits(['inspect'])
 const opened = ref(false)
 const trail = ref([])
 const pendingId = ref('')
@@ -14,7 +15,7 @@ const error = ref('')
 const page = ref(1)
 const pageSize = 12
 let revision = 0
-const current = computed(() => trail.value.at(-1) || props.task)
+const current = computed(() => trail.value[trail.value.length - 1] || props.task)
 const origins = computed(() => current.value.inputOrigins || [])
 const visibleOrigins = computed(() => origins.value.slice((page.value - 1) * pageSize, page.value * pageSize))
 const available = computed(() => props.task.inputOrigins?.length || props.task.inputOriginWarnings?.length || props.task.retryOf)
@@ -36,13 +37,24 @@ watch(
     error.value = ''
   }
 )
-watch(opened, () => {
-  revision += 1
-  trail.value = []
-  pendingId.value = ''
-  error.value = ''
-  page.value = 1
-})
+watch(
+  opened,
+  () => {
+    if (opened.value) emit('inspect')
+    revision += 1
+    trail.value = []
+    pendingId.value = ''
+    error.value = ''
+    page.value = 1
+  },
+  { flush: 'sync' }
+)
+const close = () => {
+  opened.value = false
+}
+onDeactivated(close)
+onBeforeUnmount(close)
+watch(() => props.task.id, close, { flush: 'sync' })
 const openRelated = async (id) => {
   if (!id) return
   if ([props.task.id, ...trail.value.map((task) => task.id)].includes(id)) {
@@ -70,66 +82,58 @@ const back = () => {
 }
 
 const savingWorkflow = ref(false)
-const saveChainAsWorkflow = async () => {
-  const firstOrigin = origins.value[0]
-  if (!firstOrigin) return
+const proposal = ref(null)
+const savedFlow = ref('')
+watch([opened, () => current.value.id], () => {
+  proposal.value = null
+  savedFlow.value = ''
+})
+const prepareChain = async () => {
+  if (savingWorkflow.value) return
+  const taskId = current.value.id
+  const stamp = revision
   savingWorkflow.value = true
+  error.value = ''
   try {
-    let parentArgs = {}
-    if (firstOrigin.sourceTaskId && firstOrigin.sourceAvailable !== false) {
-      const parentRes = await callApi('task_get', { id: firstOrigin.sourceTaskId })
-      if (parentRes.ok && parentRes.data?.task?.args?.[0]) {
-        parentArgs = safeConfiguration(parentRes.data.task.args[0])
-      }
-    }
-    const childArgs = safeConfiguration(current.value.args?.[0] || {})
-    const step1Label = methodLabel(firstOrigin.sourceMethod)
-    const step2Label = methodLabel(current.value.method)
-    const rawChildArgs = current.value.args?.[0] || {}
-    const usesSingleFile = 'filePath' in rawChildArgs || 'file' in rawChildArgs
-    const childBindingArgs = {
-      ...childArgs,
-      ...(usesSingleFile ? { filePath: '{{steps.step1.outputPaths.0}}' } : { files: '{{steps.step1.outputPaths}}' })
-    }
-    const workflowPayload = {
-      name: `${step1Label} → ${step2Label}`,
-      description: `由任务接力链路自动生成（源任务 ${firstOrigin.sourceTaskId} → ${current.value.id}）`,
-      steps: [
-        {
-          id: 'step1',
-          name: step1Label,
-          method: firstOrigin.sourceMethod,
-          args: { ...parentArgs, files: '{{input.files}}' },
-          onError: 'stop',
-          onPartial: 'stop'
-        },
-        {
-          id: 'step2',
-          name: step2Label,
-          method: current.value.method,
-          args: childBindingArgs,
-          onError: 'stop',
-          onPartial: 'stop'
-        }
-      ]
-    }
-    const res = await callApi('workflow_save', workflowPayload)
-    if (res.ok) {
-      ElMessage.success(`已保存工作流：${workflowPayload.name}`)
-    } else {
-      ElMessage.error(res.message || '保存工作流失败')
-    }
+    const response = await callApi('task_chain_plan', { id: taskId })
+    if (stamp !== revision || taskId !== current.value.id) return
+    if (!response.ok) throw new Error(response.message || '无法确认任务来源')
+    proposal.value = response.data
   } catch (err) {
-    ElMessage.error(err?.message || '保存工作流失败')
+    if (stamp === revision) error.value = err?.message || '无法读取接力步骤'
   } finally {
     savingWorkflow.value = false
   }
+}
+
+const saveChainAsWorkflow = async () => {
+  const workflow = proposal.value?.workflow
+  if (savingWorkflow.value || !workflow?.name?.trim()) return
+  const stamp = revision
+  savingWorkflow.value = true
+  try {
+    const response = await callApi('workflow_save', { ...workflow, validateArguments: true })
+    if (stamp !== revision || proposal.value?.workflow !== workflow) return
+    if (!response.ok) throw new Error(response.message || '保存工作流失败')
+    savedFlow.value = response.data.workflow.id
+    ElMessage.success('工作流已保存，尚未执行')
+  } catch (err) {
+    if (stamp === revision) ElMessage.error(err?.message || '保存工作流失败')
+  } finally {
+    savingWorkflow.value = false
+  }
+}
+
+const showSaved = () => {
+  pendingWorkflowId.value = savedFlow.value
+  opened.value = false
+  window.dispatchEvent(new CustomEvent('ppx-navigate', { detail: { tool: 'workflow', feature: 'workflows' } }))
 }
 </script>
 
 <template>
   <el-button v-if="available" class="task-origins-button" size="small" text @click="opened = true">输入来源{{ task.inputOrigins?.length ? `（${task.inputOrigins.length}）` : '' }}</el-button>
-  <el-dialog v-model="opened" title="输入来源" width="min(820px, 94vw)" top="5vh" append-to-body class="ppx-origins-dialog">
+  <el-dialog v-model="opened" title="输入来源" width="min(820px, 94vw)" top="5vh" append-to-body class="ppx-origins-dialog" @close="close">
     <header class="origin-task">
       <el-button v-if="trail.length" size="small" plain @click="back">返回上一任务</el-button>
       <div>
@@ -141,11 +145,11 @@ const saveChainAsWorkflow = async () => {
     <p class="origin-note">记录明确接收后使用的主文件路径；不校验文件内容是否被外部修改。</p>
     <el-alert v-if="error" :title="error" type="warning" :closable="false" show-icon class="origin-error" />
     <el-alert v-if="current.inputOriginWarnings?.length" :title="current.inputOriginWarnings.join('；')" type="warning" :closable="false" show-icon class="origin-error" />
-    <div v-if="current.retryOf" class="retry-origin">
+    <div v-if="current.retryOf && !proposal" class="retry-origin">
       <span>这是一次重试，原任务：</span><code>{{ current.retryOf }}</code>
       <el-button size="small" text type="primary" :loading="pendingId === current.retryOf" @click="openRelated(current.retryOf)">查看原任务</el-button>
     </div>
-    <ol v-if="origins.length" class="origin-list">
+    <ol v-if="!proposal && origins.length" class="origin-list">
       <li v-for="(origin, index) in visibleOrigins" :key="`${origin.sourceTaskId}:${origin.inputPath}`" class="origin-item">
         <span class="origin-number">{{ (page - 1) * pageSize + index + 1 }}</span>
         <div class="origin-file">
@@ -158,20 +162,63 @@ const saveChainAsWorkflow = async () => {
         <el-button size="small" :disabled="origin.sourceAvailable === false" :loading="pendingId === origin.sourceTaskId" @click="openRelated(origin.sourceTaskId)">查看来源任务</el-button>
       </li>
     </ol>
-    <el-empty v-else :image-size="44" description="未记录接力主输入来源" />
-    <el-pagination v-if="origins.length > pageSize" v-model:current-page="page" :page-size="pageSize" :total="origins.length" layout="prev, pager, next, total" />
-    <section v-if="trail.length" class="source-results">
+    <el-empty v-else-if="!proposal" :image-size="44" description="未记录接力主输入来源" />
+    <el-pagination v-if="!proposal && origins.length > pageSize" v-model:current-page="page" :page-size="pageSize" :total="origins.length" layout="prev, pager, next, total" />
+    <section v-if="!proposal && trail.length" class="source-results">
       <p>{{ current.message }}</p>
       <ResultActions :assets="current.outputs || []" :source-task-id="current.id" @sent="opened = false" />
     </section>
+    <section v-if="proposal" class="chain-plan">
+      <h3>{{ savedFlow ? '已保存工作流' : '核对工作流' }} · {{ proposal.steps.length }} 步</h3>
+      <el-input v-model="proposal.workflow.name" maxlength="120" aria-label="工作流名称" placeholder="工作流名称" :disabled="savingWorkflow || !!savedFlow" />
+      <ol>
+        <li v-for="step in proposal.steps" :key="step.id">
+          <strong>{{ step.id }} · {{ step.label }}</strong>
+          <span>{{ step.sources.length ? '取自 ' + step.sources.join('、') + ' 的 ' + step.linked + ' 份输出' : '从运行输入开始' }}</span>
+        </li>
+      </ol>
+      <p>只保存参数和步骤间的文件对应关系，遇到失败或部分完成时停止。保存后不会自动执行。</p>
+      <details v-if="proposal.inputs.length">
+        <summary>运行时可填写 {{ proposal.inputs.length }} 项输入</summary>
+        <ul>
+          <li v-for="field in proposal.inputs" :key="field.name">{{ field.stepId }} · {{ field.label }}</li>
+        </ul>
+      </details>
+      <el-alert v-for="message in proposal.warnings" :key="message" type="warning" :title="message" :closable="false" />
+    </section>
     <template #footer>
-      <el-button v-if="origins.length" type="primary" plain :loading="savingWorkflow" @click="saveChainAsWorkflow">保存此链路为工作流</el-button>
+      <el-button v-if="savedFlow" type="primary" @click="showSaved">查看已保存的工作流</el-button>
+      <template v-else-if="proposal">
+        <el-button :disabled="savingWorkflow" @click="proposal = null">返回来源</el-button>
+        <el-button type="primary" :disabled="!proposal.workflow.name.trim()" :loading="savingWorkflow" @click="saveChainAsWorkflow">保存工作流</el-button>
+      </template>
+      <el-button v-else-if="origins.length" type="primary" plain :loading="savingWorkflow" :disabled="!!pendingId" @click="prepareChain">保存此链路为工作流</el-button>
       <el-button @click="opened = false">关闭</el-button>
     </template>
   </el-dialog>
 </template>
 
 <style scoped>
+.chain-plan {
+  display: grid;
+  gap: 12px;
+}
+.chain-plan h3,
+.chain-plan p,
+.chain-plan ol {
+  margin: 0;
+}
+.chain-plan li {
+  margin: 6px 0;
+}
+.chain-plan span {
+  margin-left: 14px;
+  color: var(--ppx-text-muted);
+}
+.chain-plan summary {
+  cursor: pointer;
+  color: var(--el-color-primary);
+}
 :global(.ppx-origins-dialog) {
   display: flex;
   flex-direction: column;

@@ -3,14 +3,14 @@
  * ensureLibreOffice.js —— init 安装流程的一环：尽力安装 LibreOffice。
  *
  * 背景：
- *   Word 工具的「按页码拆分 / 切割」依赖 LibreOffice 将 .docx 渲染为 PDF 以获取真实分页。
+ *   Word 按页处理和转换中心的 Office 排版预览、PDF 导出需要 LibreOffice。
  *   LibreOffice 是系统级应用（非 pip 包），需按平台单独安装：
  *     - macOS  : Homebrew  ->  brew install --cask libreoffice
  *     - Windows: winget / choco
- *     - Linux  : apt -> libreoffice-writer
+ *     - Linux  : apt -> Writer、Calc、Impress
  *
  * 设计原则（重要）：
- *   该能力对整个应用而言是「可选」的（仅 Word 按页码功能用到）。因此本脚本始终以退出码 0
+ *   LibreOffice 是可选组件。本脚本始终以退出码 0
  *   结束——即使未检测到包管理器、用户拒绝 sudo、或安装失败，也只打印提示而不让 `pnpm run init`
  *   中断。其余功能不受影响。
  */
@@ -19,6 +19,7 @@
 
 const { spawnSync } = require('child_process')
 const fs = require('fs')
+const path = require('path')
 
 const GREEN = '\x1b[32m'
 const YELLOW = '\x1b[33m'
@@ -92,14 +93,72 @@ function installWindows() {
   warn('请手动安装：https://www.libreoffice.org/download/')
 }
 
-function installLinux() {
-  if (!hasCommand('apt-get')) {
-    warn('未检测到 apt-get，无法自动安装。请使用发行版包管理器安装 libreoffice-writer。')
+const officeParts = ['writer', 'calc', 'impress']
+
+/** Match the launcher chosen by office_runtime.py, including symlinks under /usr/bin. */
+function linuxOffice() {
+  const paths = (process.env.PATH || '').split(path.delimiter).filter((dir) => path.isAbsolute(dir))
+  paths.push('/usr/bin', '/usr/local/bin')
+  const explicit = (process.env.FLYINGMOUSE_LIBREOFFICE_PATH || '').trim().replace(/^"|"$/g, '')
+  const candidates = path.isAbsolute(explicit) ? [explicit] : []
+  for (const name of ['soffice', 'libreoffice']) {
+    candidates.push(...paths.map((dir) => path.join(dir, name)))
+  }
+  for (const file of candidates) {
+    let program
+    try {
+      if (!fs.statSync(file).isFile()) continue
+      fs.accessSync(file, fs.constants.X_OK)
+      program = path.dirname(fs.realpathSync(file))
+    } catch (_) {
+      continue
+    }
+    const share = path.resolve(program, '../share')
+    const missing = officeParts.filter((part) =>
+      !['.registry', 'registry'].some((folder) => fs.existsSync(path.join(share, folder, part + '.xcd')))
+    )
+    if (path.basename(program) !== 'program' ||
+        (missing.length === officeParts.length && !fs.existsSync(path.join(share, '.registry')))) {
+      return { missing: null, system: false }
+    }
+    return { missing, system: program === '/usr/lib/libreoffice/program' }
+  }
+  return { missing: officeParts, system: true }
+}
+
+function ensureLinux() {
+  const { missing, system } = linuxOffice()
+  if (!missing) {
+    warn('已找到 LibreOffice，自定义启动器无法确认组件，请检查 Writer、Calc 和 Impress。')
     return
   }
-  // 已在 initInstallLinuxPre 中执行过 apt update，这里只补装 writer 组件
-  if (!run('sudo', ['apt-get', 'install', '-y', 'libreoffice-writer'])) {
-    warn('apt 安装失败，请手动执行：sudo apt-get install -y libreoffice-writer')
+  if (!missing.length) {
+    log('已检测到 LibreOffice Writer、Calc 和 Impress。')
+    return
+  }
+  if (!system) {
+    warn('已选用独立 LibreOffice，请在同一安装中补齐组件：' + missing.join('、'))
+    return
+  }
+  // Respect an existing headless installation. Do not remove an installed
+  // component to satisfy an optional dependency.
+  const core = spawnSync('dpkg-query', ['-W', '-f=${db:Status-Status}', 'libreoffice-core-nogui'], {
+    encoding: 'utf8', timeout: 5000
+  })
+  const suffix = core.status === 0 && core.stdout.trim() === 'installed' ? '-nogui' : ''
+  const packages = missing.map((part) => 'libreoffice-' + part + suffix)
+  if (!hasCommand('apt-get')) {
+    warn('请使用发行版包管理器补装 LibreOffice 组件：' + missing.join('、'))
+    return
+  }
+  const args = ['apt-get', 'install', '--no-remove', '-y', ...packages]
+  const ok = process.getuid() === 0 ? run(args[0], args.slice(1)) : run('sudo', args)
+  if (!ok) {
+    warn('可选组件安装失败，请检查系统软件源后执行 sudo ' + args.join(' '))
+  } else if (linuxOffice().missing?.length === 0) {
+    log('已检测到 LibreOffice Writer、Calc 和 Impress。')
+  } else {
+    warn('未能确认全部 LibreOffice 组件，请检查本机安装和命令路径。')
   }
 }
 
@@ -108,22 +167,29 @@ function main() {
     log('CI 环境，跳过 LibreOffice 安装（仅最终用户运行时可选依赖，不参与构建打包）。')
     return
   }
+  if (process.platform === 'linux') {
+    try {
+      ensureLinux()
+    } catch (err) {
+      warn('未能补齐 LibreOffice 可选组件：' + err.message)
+    }
+    return
+  }
   if (alreadyInstalled()) {
     log('已检测到 LibreOffice，跳过安装。')
     return
   }
-  log('未检测到 LibreOffice，Word「按页码」功能需要它，正在尝试安装…')
+  log('未检测到 LibreOffice，正在为 Word 按页处理和 Office 转 PDF 尝试安装…')
   try {
     if (process.platform === 'darwin') installMac()
     else if (process.platform === 'win32') installWindows()
-    else installLinux()
   } catch (err) {
     warn(`安装过程出现异常：${err && err.message ? err.message : err}`)
   }
   if (alreadyInstalled()) {
     log('LibreOffice 已就绪。')
   } else {
-    warn('LibreOffice 未安装成功——不影响其它功能；如需 Word 按页码功能，请稍后手动安装。')
+    warn('未找到 LibreOffice。如需 Word 按页处理或 Office 排版导出，请稍后手动安装。')
   }
 }
 

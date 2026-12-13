@@ -1,9 +1,12 @@
 <script setup>
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watchEffect } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue'
+import { currentTarget } from './utils/toolTargets'
 import { version as appVersion } from '../package.json'
 import WorkspacePresets from './components/shared/WorkspacePresets.vue'
 import ResultActions from './components/shared/ResultActions.vue'
-import { currentIncomingAssets as incomingAssets, clearIncomingFiles, incomingRouteId, workspaceTool } from './utils/workspace'
+import { currentIncomingAssets as incomingAssets, returnIncomingToHome, incomingRouteId, incomingConversion, pendingConversionDirection, workspaceFeatures, workspaceTool } from './utils/workspace'
+import { useLaunchFiles } from './composables/useLaunchFiles'
+import { directionById } from './utils/conversionDirections'
 import { RESULT_ROUTES } from './utils/resultRouting.mjs'
 import { loadOperationCatalog, runningTasks, tasks } from './utils/taskCenter'
 import { List, Moon, Search, SetUp, Sunny } from '@element-plus/icons-vue'
@@ -58,10 +61,33 @@ watchEffect(() => {
 })
 const activeFeature = ref('')
 const incomingTarget = computed(() => RESULT_ROUTES.find((route) => route.id === incomingRouteId.value))
-const collapsed = ref(localStorage.getItem('ppx-sidebar-collapsed') === '1')
+const displayPreference = (key, fallback, allowed) => {
+  const value = ref(fallback)
+  try {
+    const stored = localStorage.getItem(key)
+    if (allowed.includes(stored)) value.value = stored
+  } catch {
+    // Theme and layout remain available in this session even without storage.
+  }
+  watch(value, (next) => {
+    try {
+      localStorage.setItem(key, next)
+    } catch {
+      /* Keep the selected value in memory. */
+    }
+  })
+  return value
+}
+const sidebarState = displayPreference('ppx-sidebar-collapsed', '0', ['0', '1'])
+const collapsed = computed({
+  get: () => sidebarState.value === '1',
+  set: (value) => {
+    sidebarState.value = value ? '1' : '0'
+  }
+})
 const cmdOpen = ref(false)
-const theme = ref(localStorage.getItem('ppx-theme') || 'light')
-const density = ref(localStorage.getItem('ppx-density') || 'regular')
+const theme = displayPreference('ppx-theme', 'light', ['light', 'dark'])
+const density = displayPreference('ppx-density', 'regular', ['compact', 'regular', 'comfy'])
 const searchShortcutModifier = computed(() => {
   if (typeof navigator === 'undefined') return 'Ctrl'
   const platform = navigator.userAgentData?.platform || navigator.platform || ''
@@ -70,123 +96,40 @@ const searchShortcutModifier = computed(() => {
 
 const activeTool = computed(() => toolById(active.value))
 const activeView = computed(() => VIEWS[active.value] || HomeLauncher)
-const latestOutputTask = computed(() => tasks.value.find((task) => task.tool === active.value && task.outputs?.length))
+const currentFeature = computed(() => workspaceFeatures[active.value] || activeFeature.value)
+const latestOutputTask = computed(() =>
+  tasks.value.find((task) => {
+    if (!task.outputs?.length) return false
+    const target = currentTarget(task.tool, task.feature)
+    return target.tool === active.value && (!currentFeature.value || target.feature === currentFeature.value)
+  })
+)
 onMounted(() => {
   if (window.pywebview?.api) loadOperationCatalog()
   else window.addEventListener('pywebviewready', loadOperationCatalog, { once: true })
 })
-
-const LEGACY_CONVERSION_ROUTES = {
-  'image:convert': { tool: 'conversion', feature: 'universal' },
-  'image:pdf': { tool: 'conversion', feature: 'images-pdf' },
-  'pdf:image': { tool: 'conversion', feature: 'universal' },
-  'pdf:word': { tool: 'conversion', feature: 'universal' },
-  'video:convert': { tool: 'conversion', feature: 'universal' }
-}
-
-const CONVERSION_EXTENSIONS = new Set([
-  'jpg',
-  'jpeg',
-  'png',
-  'webp',
-  'gif',
-  'avif',
-  'tif',
-  'tiff',
-  'bmp',
-  'heic',
-  'heif',
-  'ico',
-  'tga',
-  'cr2',
-  'cr3',
-  'crw',
-  'nef',
-  'arw',
-  'dng',
-  'raf',
-  'rw2',
-  'orf',
-  'pef',
-  'srw',
-  '3fr',
-  'erf',
-  'fff',
-  'iiq',
-  'kdc',
-  'mef',
-  'mrw',
-  'x3f',
-  'txt',
-  'md',
-  'markdown',
-  'html',
-  'htm',
-  'json',
-  'csv',
-  'log',
-  'xml',
-  'yaml',
-  'yml',
-  'epub',
-  'mobi',
-  'doc',
-  'docx',
-  'odt',
-  'rtf',
-  'wps',
-  'wpt',
-  'wpd',
-  'ofd',
-  'xls',
-  'xlsx',
-  'xlsm',
-  'ods',
-  'tsv',
-  'et',
-  'ett',
-  'ppt',
-  'pptx',
-  'odp',
-  'dps',
-  'dpt',
-  'pdf',
-  'mp3',
-  'wav',
-  'flac',
-  'm4a',
-  'aac',
-  'ogg',
-  'opus',
-  'wma',
-  'mp4',
-  'mov',
-  'mkv',
-  'webm',
-  'avi',
-  'm4v',
-  'wmv',
-  'flv',
-  'zip'
-])
 
 watchEffect(() => {
   const el = document.documentElement
   el.dataset.theme = theme.value
   el.dataset.density = density.value
   el.classList.toggle('dark', theme.value === 'dark')
-  localStorage.setItem('ppx-theme', theme.value)
-  localStorage.setItem('ppx-density', density.value)
 })
 
-watchEffect(() => {
-  localStorage.setItem('ppx-sidebar-collapsed', collapsed.value ? '1' : '0')
-})
-
-const onKey = (event) => {
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+// The title bar stays above the page for native window controls. Do not let
+// it or a global shortcut navigate out from under a modal editing session.
+// Dialog-owned actions can still navigate explicitly through ppx-navigate.
+const dialogOpen = () => document.body.classList.contains('el-popup-parent--hidden') || [...document.querySelectorAll('[role="dialog"][aria-modal="true"], [role="alertdialog"]')].some((dialog) => dialog.getClientRects().length > 0)
+const guardTitleActions = (event) => {
+  if (cmdOpen.value || dialogOpen()) {
     event.preventDefault()
-    cmdOpen.value = !cmdOpen.value
+    event.stopPropagation()
+  }
+}
+const onKey = (event) => {
+  if (!event.isComposing && !event.repeat && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault()
+    if (cmdOpen.value || !dialogOpen()) cmdOpen.value = !cmdOpen.value
   }
 }
 
@@ -196,38 +139,21 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
 let navigationSequence = 0
 const go = (target) => {
   const rawId = typeof target === 'string' ? target : target?.tool || target?.id
-  const rawFeature = typeof target === 'object' ? target.feature || '' : ''
-  const redirect = LEGACY_CONVERSION_ROUTES[`${rawId}:${rawFeature}`]
-  const id = redirect?.tool || rawId
+  const rawFeature = typeof target === 'object' ? target?.feature || '' : ''
+  const { tool: id, feature, direction } = currentTarget(rawId, rawFeature, target?.direction)
   if (!id) return
-  const feature = redirect?.feature || rawFeature
   const sequence = ++navigationSequence
+  cmdOpen.value = false
+  pendingConversionDirection.value = direction && !target?.fromHandoff ? { ...directionById(direction) } : null
   active.value = id
   activeFeature.value = ''
   nextTick(() => {
     if (sequence === navigationSequence) activeFeature.value = feature
   })
-  if (toolById(id)) pushRecent(id, feature)
+  if (toolById(id)) pushRecent(id, feature, direction)
 }
 
-const routeLaunchFiles = async () => {
-  const encoded = new URLSearchParams(window.location.search).get('openFiles')
-  if (!encoded) return
-  try {
-    const files = JSON.parse(encoded)
-    if (!Array.isArray(files) || !files.length) return
-    window.__PPX_OPEN_FILES__ = files
-    const extension = String(files[0]).split('.').pop().toLowerCase()
-    const route = CONVERSION_EXTENSIONS.has(extension) ? { tool: 'conversion', feature: 'universal' } : { tool: 'file', feature: 'search' }
-    go(route)
-    await nextTick()
-    window.dispatchEvent(new CustomEvent('ppx-open-files', { detail: { files } }))
-  } catch {
-    // Ignore malformed launch parameters; the normal home page remains usable.
-  }
-}
-
-onMounted(routeLaunchFiles)
+useLaunchFiles(() => navigationSequence === 0 && !cmdOpen.value && !dialogOpen(), go)
 
 const onNavigate = (event) => go(event.detail)
 onMounted(() => window.addEventListener('ppx-navigate', onNavigate))
@@ -256,23 +182,25 @@ const cycleDensity = () => {
         </div>
       </template>
       <template #right>
-        <el-button text circle title="任务中心" aria-label="打开任务中心" class="title-task-btn" @click="go('tasks')">
-          <el-icon :size="18"><List /></el-icon>
-          <span v-if="runningTasks.length" class="title-task-badge" aria-hidden="true">{{ runningTasks.length }}</span>
-        </el-button>
-        <el-button text circle title="模块管理" aria-label="打开模块管理" @click="go('modules')">
-          <el-icon :size="18"><SetUp /></el-icon>
-        </el-button>
-        <el-button text circle :title="`搜索 (${searchShortcutModifier} + K)`" aria-label="搜索功能" @click="cmdOpen = true">
-          <el-icon :size="18"><Search /></el-icon>
-        </el-button>
-        <el-button text size="small" class="density-btn" :title="`界面密度：${DENSITY_LABELS[density] || '标准'}（点击切换）`" aria-label="切换界面密度" @click="cycleDensity">
-          {{ DENSITY_LABELS[density] || '标准' }}
-        </el-button>
-        <el-button text circle title="切换主题" aria-label="切换主题" @click="toggleTheme">
-          <el-icon :size="18"><component :is="theme === 'dark' ? Sunny : Moon" /></el-icon>
-        </el-button>
-        <BtnUpdate />
+        <div class="title-actions" @click.capture="guardTitleActions">
+          <el-button text circle title="任务中心" aria-label="打开任务中心" class="title-task-btn" @click="go('tasks')">
+            <el-icon :size="18"><List /></el-icon>
+            <span v-if="runningTasks.length" class="title-task-badge" aria-hidden="true">{{ runningTasks.length }}</span>
+          </el-button>
+          <el-button text circle title="模块管理" aria-label="打开模块管理" @click="go('modules')">
+            <el-icon :size="18"><SetUp /></el-icon>
+          </el-button>
+          <el-button text circle :title="`搜索 (${searchShortcutModifier} + K)`" aria-label="搜索功能" @click="cmdOpen = true">
+            <el-icon :size="18"><Search /></el-icon>
+          </el-button>
+          <el-button text size="small" class="density-btn" :title="`界面密度：${DENSITY_LABELS[density] || '标准'}（点击切换）`" aria-label="切换界面密度" @click="cycleDensity">
+            {{ DENSITY_LABELS[density] || '标准' }}
+          </el-button>
+          <el-button text circle title="切换主题" aria-label="切换主题" @click="toggleTheme">
+            <el-icon :size="18"><component :is="theme === 'dark' ? Sunny : Moon" /></el-icon>
+          </el-button>
+          <BtnUpdate />
+        </div>
       </template>
     </WindowTitleBar>
 
@@ -290,16 +218,17 @@ const cycleDensity = () => {
             <div class="tool-name">{{ activeTool.name }}</div>
             <div class="tool-desc">{{ activeTool.desc }}</div>
           </div>
-          <WorkspacePresets :tool="active" :active-feature="activeFeature" />
-          <ResultActions :assets="latestOutputTask?.outputs || []" :source-task-id="latestOutputTask?.id || ''" />
+          <WorkspacePresets :tool="active" :active-feature="currentFeature" />
+          <ResultActions recent :assets="latestOutputTask?.outputs || []" :source-task-id="latestOutputTask?.id || ''" />
           <el-tag v-if="activeTool.badge" class="tool-badge" size="small" effect="plain">{{ activeTool.badge }}</el-tag>
         </header>
 
         <div class="tool-content">
-          <el-alert v-if="incomingAssets.length" class="incoming-notice" :title="`待接收：${incomingAssets.length} 个结果 → ${incomingTarget?.label || activeTool?.name || '下一工具'}`" type="info" show-icon :closable="false">
-            <p>在目标操作中点击“使用上一步结果”或主文件选择按钮。{{ incomingTarget?.capability?.maximumAssets ? '接收将替换当前源文件，其它参数保留。' : '接收会追加到当前队列并去重。' }} 接收后不会自动执行。</p>
+          <el-alert v-if="incomingAssets.length" class="incoming-notice" :title="`待接收 ${incomingAssets.length} 个文件 → ${incomingConversion?.label || incomingTarget?.label || activeTool?.name || '下一工具'}`" type="info" show-icon :closable="false">
+            <p v-if="incomingConversion">接收时仅为本次文件设置目标格式。同路径文件沿用原顺序，接收后不会自动执行。</p>
+            <p v-else>点击目标工具的主文件选择按钮接收。{{ incomingTarget?.capability?.maximumAssets === 2 ? '将按顺序替换主表和对照表。' : incomingTarget?.capability?.maximumAssets === 1 ? '将替换当前源文件。' : '将追加到队列并去重。' }} 接收后不会自动执行。</p>
             <el-button text type="primary" size="small" @click="go(incomingTarget)">返回目标操作</el-button>
-            <el-button text size="small" @click="clearIncomingFiles">取消接收</el-button>
+            <el-button text size="small" @click="returnIncomingToHome()">放回首页清单</el-button>
           </el-alert>
           <div class="active-tool-view">
             <transition name="view" mode="out-in">
@@ -325,6 +254,14 @@ const cycleDensity = () => {
   box-sizing: border-box;
   background: var(--ppx-bg-deep);
   --titlebar-height: 35px;
+}
+.title-actions {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+}
+:global(body.el-popup-parent--hidden .title-actions) {
+  opacity: 0.55;
 }
 .app-body {
   flex: 1;

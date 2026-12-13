@@ -12,15 +12,31 @@ const { isPlatformSupported, isToolEnabled, resetToolPreferences, setToolEnabled
 const { state, loadCapabilities } = useCapabilities()
 
 const groups = computed(() => GROUPS.map((group) => ({ ...group, tools: TOOLS.filter((tool) => tool.group === group.id) })).filter((group) => group.tools.length))
-const capabilityItems = computed(() => Object.values(state.capabilities || {}))
-
-const capabilityFor = (tool) => (tool.capability ? state.capabilities?.[tool.capability] : null)
+const ready = (item) => item.available && !item.partial
+const capabilityItems = computed(() =>
+  Object.values(state.capabilities || {})
+    .filter((item) => item.id !== 'system')
+    .sort((a, b) => Number(ready(a)) - Number(ready(b)))
+)
+const missing = computed(() => capabilityItems.value.filter((item) => !ready(item)).length)
+const moduleWarning = (tool) => {
+  const item = state.capabilities?.[tool.capability]
+  if (!item) return ''
+  if (tool.id === 'word' && item.components?.writer === false) return '缺少 LibreOffice Writer，按页处理和排版预览暂不可用'
+  if (tool.id === 'conversion' && !item.available) return '外部引擎未就绪，仍可使用本机支持的格式'
+  return item.available ? '' : item.detail
+}
+const affected = {
+  ocr: '图片、扫描 PDF、表格识别和扫描页转 Word',
+  ffmpeg: '视频压缩、截取、音频提取和合并',
+  libreoffice: '按页处理 Word、Office 排版预览和本机 PDF 导出',
+  flyingmouse: '多格式互转、原尺寸图片合成和引擎合并 PDF',
+  playwright: '打开网页、点选字段和实时采集'
+}
 const repairGuide = {
-  ocr: 'OCR 随完整安装包提供。开发环境请重新运行 pnpm run init；安装版请下载完整安装包。',
-  ffmpeg: '请安装 FFmpeg，并确保 ffmpeg 与 ffprobe 能被系统识别。安装完成后回到本页重新检测。',
-  libreoffice: '请安装 LibreOffice。PPX 会自动检测 soffice，用于 Word 真实分页。',
-  flyingmouse: '完整安装包已内置 FlyingMouse Format。若组件缺失，请重新安装；开发环境请运行 pnpm run prepare:flyingmouse。',
-  system: '系统高级诊断仅在 Windows 上提供，其他平台不受影响。'
+  ocr: '请从完整安装包恢复本地 OCR 模型。模型齐全后重新检测，无需上传文件。',
+  ffmpeg: '请确认 FFmpeg 和 ffprobe 均已安装并加入 PATH，重新打开 PPX 后再检测。',
+  libreoffice: '请按需要补装 Writer（文字）、Calc（表格）或 Impress（演示），并确认 soffice 可用。按标题拆分、合并与批量替换 Word 仍可使用。'
 }
 
 const repairCapability = async (item) => {
@@ -29,7 +45,11 @@ const repairCapability = async (item) => {
     ElMessage.info('请在网页采集页面选择下载源并安装 Chromium 内核')
     return
   }
-  await ElMessageBox.alert(repairGuide[item.id] || item.detail, `${item.name}修复指引`, { confirmButtonText: '知道了' })
+  if (item.id === 'flyingmouse') {
+    emit('open', { tool: 'conversion', feature: 'engine' })
+    return
+  }
+  await ElMessageBox.alert(repairGuide[item.id] || item.detail, `${item.name}修复指引`, { confirmButtonText: '知道了' }).catch(() => {})
 }
 
 const toggle = (tool, value) => {
@@ -51,7 +71,7 @@ onMounted(() => loadCapabilities())
       <div>
         <span class="eyebrow">按需启用</span>
         <h1>工具与能力</h1>
-        <p>核心文档工具始终可用；媒体、协作、系统等模块可按需开启，侧栏只显示你需要的功能。</p>
+        <p>核心工具保留在侧栏。可选模块可以随时开启或隐藏，历史记录仍会保留。</p>
       </div>
       <div class="head-actions">
         <el-button :loading="state.loading" @click="loadCapabilities(true)"
@@ -62,29 +82,28 @@ onMounted(() => loadCapabilities())
       </div>
     </header>
 
-    <el-alert class="safety-note" type="success" :closable="false" show-icon title="精简核心办公模块，下线冗余系统诊断" description="已下线低频的 Windows 系统进程/网络/注册表诊断面板，保留高频办公文档、批处理工作流与本地数据维护。" />
-
     <section class="capability-section">
       <div class="section-title">
         <div>
           <h2>本机能力</h2>
-          <p>外部组件缺失时会在对应模块给出提示，不影响其他工具。</p>
+          <p>{{ state.loading ? '正在核对本机组件…' : missing ? missing + ' 项能力需要检查，已列在前面。' : '各工具按实际需要调用组件。' }}</p>
         </div>
         <el-tag v-if="state.platform" effect="plain">{{ state.platform }}</el-tag>
       </div>
       <el-alert v-if="state.error" type="warning" :closable="false" :title="state.error" />
       <div v-if="capabilityItems.length" class="capability-grid">
         <article v-for="item in capabilityItems" :key="item.id" class="capability-card">
-          <span class="cap-icon" :class="{ ready: item.available }"
-            ><el-icon><CircleCheck v-if="item.available" /><WarningFilled v-else /></el-icon
+          <span class="cap-icon" :class="{ ready: ready(item) }"
+            ><el-icon><CircleCheck v-if="ready(item)" /><WarningFilled v-else /></el-icon
           ></span>
           <div>
             <b>{{ item.name }}</b>
-            <p>{{ item.detail }}</p>
+            <p>{{ affected[item.id] }}</p>
+            <p v-if="item.detail" class="cap-detail">{{ item.detail }}</p>
           </div>
           <div class="cap-actions">
-            <el-tag :type="item.available ? 'success' : 'warning'" size="small" effect="plain">{{ item.available ? '可用' : '未就绪' }}</el-tag>
-            <el-button v-if="!item.available" text type="primary" size="small" @click="repairCapability(item)">处理</el-button>
+            <el-tag :type="ready(item) ? 'success' : 'warning'" size="small" effect="plain">{{ item.partial ? '部分可用' : item.available ? '可用' : '未就绪' }}</el-tag>
+            <el-button v-if="!ready(item)" text type="primary" size="small" @click="repairCapability(item)">{{ item.id === 'playwright' ? '管理内核' : item.id === 'flyingmouse' ? '查看引擎' : '查看处理方法' }}</el-button>
           </div>
         </article>
       </div>
@@ -113,8 +132,8 @@ onMounted(() => loadCapabilities())
             <span v-if="!isPlatformSupported(tool)" class="module-warning"
               ><el-icon><Connection /></el-icon>当前平台不支持</span
             >
-            <span v-else-if="capabilityFor(tool) && !capabilityFor(tool).available" class="module-warning"
-              ><el-icon><WarningFilled /></el-icon>{{ capabilityFor(tool).detail }}</span
+            <span v-else-if="moduleWarning(tool)" class="module-warning"
+              ><el-icon><WarningFilled /></el-icon>{{ moduleWarning(tool) }}</span
             >
           </div>
           <div class="module-actions">
@@ -139,8 +158,7 @@ onMounted(() => loadCapabilities())
 }
 .page-head,
 .module-section,
-.capability-section,
-.safety-note {
+.capability-section {
   max-width: 1040px;
   margin-left: auto;
   margin-right: auto;
@@ -171,10 +189,15 @@ h1 {
 }
 .head-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
-.safety-note {
-  margin-bottom: 20px;
+.head-actions .el-button {
+  margin: 0;
+}
+.cap-detail,
+.module-warning {
+  overflow-wrap: anywhere;
 }
 .capability-section,
 .module-section {

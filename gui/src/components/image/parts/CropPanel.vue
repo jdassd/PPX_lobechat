@@ -1,11 +1,14 @@
 <script setup>
 import { useDraft } from '../../../utils/workspace'
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { callApi as pyCall, callApiRaw, hasPyApi } from '@/utils/pyapi'
+import { callApi as pyCall, callApiRaw, callTaskApi, hasPyApi, selectInputFiles } from '@/utils/pyapi'
 
 import FileSelector from '../../shared/FileSelector.vue'
 import ResultTable from '../../shared/ResultTable.vue'
+import ResultActions from '../../shared/ResultActions.vue'
+import ImageEffectPreview from '../../shared/ImageEffectPreview.vue'
+import { openPath } from '../../file/parts/useFileBatch'
 
 const props = defineProps({
   supportedFormats: {
@@ -54,9 +57,24 @@ const RATIO_OPTIONS = [
 const previewHostRef = ref(null)
 const loading = ref(false)
 const previewLoading = ref(false)
+const selecting = ref(false)
+const busy = computed(() => loading.value || previewLoading.value || selecting.value)
+const sourceFingerprint = ref('')
+const sourceNotice = ref('')
+const previewError = ref('')
+const outputWarnings = ref([])
+const outputAssets = shallowRef([])
+const outputTaskId = ref('')
+let previewSequence = 0
+let exportRevision = 0
+let disposed = false
 
 const form = useDraft('image/parts/CropPanel/form', {
   file: null,
+  rotation: 0,
+  outputFormat: 'original',
+  outputDpi: 0,
+  quality: 90,
   previewUrl: '',
   imageWidth: 0,
   imageHeight: 0,
@@ -97,6 +115,7 @@ const toPositiveNumber = (value, fallback = 1) => {
   return Number.isFinite(number) && number > 0 ? number : fallback
 }
 
+const pickPath = (file) => file?.path || file
 const selectedFiles = computed(() => (form.file ? [form.file] : []))
 const hasImage = computed(() => Boolean(form.previewUrl) && form.imageWidth > 0 && form.imageHeight > 0)
 const hasSelection = computed(() => hasImage.value && form.width > 0 && form.height > 0)
@@ -154,7 +173,10 @@ const selectionStyle = computed(() => {
   }
 })
 
-const selectionSizeLabel = computed(() => Math.round(form.width) + ' × ' + Math.round(form.height) + ' px')
+const selectionSizeLabel = computed(() => {
+  const rect = manualRect('width')
+  return rect ? rect.width + ' × ' + rect.height + ' px' : ''
+})
 
 const outputLabel = computed(() => {
   if (!hasSelection.value) return '请先在图片上设置裁剪区域'
@@ -163,6 +185,24 @@ const outputLabel = computed(() => {
   }
   return selectionSizeLabel.value + ' · 保持裁剪区域像素'
 })
+
+const outputFormats = computed(() => props.supportedFormats.raster.filter((item) => ['jpg', 'png', 'webp', 'tiff'].includes(item.value)))
+const actualFormat = computed(() => {
+  if (form.outputFormat !== 'original') return form.outputFormat
+  const suffix = String(pickPath(form.file) || '')
+    .split('.')
+    .pop()
+    .toLowerCase()
+  return { jpe: 'jpg', jfif: 'jpg', apng: 'png', avifs: 'avif', dib: 'bmp' }[suffix] || suffix
+})
+const supportsDpi = computed(() => ['png', 'jpg', 'jpeg', 'tif', 'tiff'].includes(actualFormat.value))
+const invalidSize = computed(() => {
+  if (form.mode === 'size' && !(form.exactWidth > 0 && form.exactHeight > 0)) return '请填写输出宽度和高度'
+  if (form.mode === 'ratio' && form.ratioPreset === 'custom' && !(form.ratioWidth > 0 && form.ratioHeight > 0)) return '请填写自定义宽高比'
+  if (outputSize.value && outputSize.value.width * outputSize.value.height > 100000000) return '输出尺寸不能超过 1 亿像素'
+  return ''
+})
+const upscaling = computed(() => hasSelection.value && outputSize.value && (outputSize.value.width > Math.round(form.width) || outputSize.value.height > Math.round(form.height)))
 
 const resultItems = computed(() => {
   if (!form.result) return []
@@ -182,8 +222,6 @@ const ensurePyReady = () => {
   return true
 }
 
-const pickPath = (file) => file?.path || file
-
 const setCropRect = ({ x, y, width, height }) => {
   if (!form.imageWidth || !form.imageHeight) return
   const safeWidth = clamp(Number(width) || 1, 1, form.imageWidth)
@@ -194,10 +232,10 @@ const setCropRect = ({ x, y, width, height }) => {
   form.y = clamp(Number(y) || 0, 0, form.imageHeight - safeHeight)
 }
 
-const initializeCrop = () => {
+const initializeCrop = (portion = 0.88) => {
   if (!form.imageWidth || !form.imageHeight) return
-  const maxWidth = form.imageWidth * 0.88
-  const maxHeight = form.imageHeight * 0.88
+  const maxWidth = form.imageWidth * portion
+  const maxHeight = form.imageHeight * portion
   let width = maxWidth
   let height = maxHeight
 
@@ -241,7 +279,7 @@ const fitCropToRatio = () => {
   })
 }
 
-const normalizeManualRect = (changedField = '') => {
+const manualRect = (changedField = '') => {
   if (!hasImage.value) return
   let width = Math.max(1, Math.round(toPositiveNumber(form.width)))
   let height = Math.max(1, Math.round(toPositiveNumber(form.height)))
@@ -259,77 +297,126 @@ const normalizeManualRect = (changedField = '') => {
   height = Math.max(1, Math.floor(height * scale))
   const x = clamp(Math.round(Number(form.x) || 0), 0, form.imageWidth - width)
   const y = clamp(Math.round(Number(form.y) || 0), 0, form.imageHeight - height)
-  setCropRect({ x, y, width, height })
+  return { x, y, width, height }
 }
 
-const clearImage = () => {
-  form.file = null
-  form.previewUrl = ''
-  form.imageWidth = 0
-  form.imageHeight = 0
+const normalizeManualRect = (field) => {
+  const rect = manualRect(field)
+  if (rect) setCropRect(rect)
+}
+
+const replaceImage = (file) => {
+  if (loading.value) return
+  const unchanged = file === form.file && !form.rotation
   form.x = 0
   form.y = 0
   form.width = 0
   form.height = 0
-  form.result = ''
-  form.resultWidth = 0
-  form.resultHeight = 0
+  form.rotation = 0
+  if (unchanged) refreshPreview()
+  else form.file = file || null
+}
+
+const receiveFiles = (files) => {
+  // The shared queue appends incoming items. Cropping always has one source.
+  const incoming = form.file && files[0] === form.file ? files.slice(1) : files
+  if (incoming.length > 1) ElMessage.info('裁剪每次处理一张图片，已载入第一张')
+  if (!files.length || incoming.length) replaceImage(incoming[0] || null)
 }
 
 const selectImage = async () => {
-  if (!ensurePyReady()) return
+  if (!ensurePyReady() || busy.value) return
+  selecting.value = true
+  const current = previewSequence
   try {
-    const files = await callApiRaw('system_pyCreateFileDialog', props.supportedFormats.imageFilter)
-    if (!files?.length) return
-
-    form.file = files[0]
-    form.previewUrl = ''
-    form.imageWidth = 0
-    form.imageHeight = 0
-    form.result = ''
-    previewLoading.value = true
-
-    const {
-      ok,
-      data: res,
-      message
-    } = await pyCall('image_preview', {
-      file: pickPath(form.file),
-      maxSize: 2048
-    })
-    if (!ok) {
-      clearImage()
-      ElMessage.error(message || '图片预览加载失败')
-      return
-    }
-    form.imageWidth = Number(res.width) || 0
-    form.imageHeight = Number(res.height) || 0
-    form.previewUrl = res.preview || ''
+    const files = await selectInputFiles('image/crop', props.supportedFormats.imageFilter)
+    if (!files?.length || disposed || current !== previewSequence) return
+    if (files.length > 1) ElMessage.info('裁剪每次处理一张图片，已载入第一张')
+    replaceImage(files[0])
   } catch (error) {
-    clearImage()
-    ElMessage.error(error?.message || '图片预览加载失败')
+    if (!disposed) ElMessage.error(error?.message || '选择图片失败')
   } finally {
-    previewLoading.value = false
+    selecting.value = false
   }
 }
 
-const onPreviewLoaded = (event) => {
-  if (!form.imageWidth || !form.imageHeight) {
-    form.imageWidth = event.target?.naturalWidth || 0
-    form.imageHeight = event.target?.naturalHeight || 0
+async function refreshPreview() {
+  const current = ++previewSequence
+  clearResult()
+  const file = pickPath(form.file)
+  const previous = { x: form.x, y: form.y, width: form.width, height: form.height }
+  interaction.active = false
+  previewError.value = ''
+  sourceNotice.value = ''
+  sourceFingerprint.value = ''
+  form.previewUrl = ''
+  form.imageWidth = 0
+  form.imageHeight = 0
+  previewLoading.value = Boolean(file)
+  if (!file) return
+  if (form.mode === 'custom') form.mode = 'free'
+  try {
+    const response = await pyCall('image_preview', { file, rotation: form.rotation, maxSize: 2048 })
+    if (disposed || current !== previewSequence) return
+    if (!response.ok) throw new Error(response.message || '图片预览加载失败')
+    const data = response.data
+    form.imageWidth = Number(data.width)
+    form.imageHeight = Number(data.height)
+    form.previewUrl = data.preview
+    sourceFingerprint.value = data.sourceFingerprint || ''
+    const notes = [data.note]
+    const valid = previous.width > 0 && previous.height > 0 && previous.x >= 0 && previous.y >= 0 && previous.x + previous.width <= form.imageWidth + 0.01 && previous.y + previous.height <= form.imageHeight + 0.01
+    if (valid) {
+      setCropRect(previous)
+      if (activeRatio.value && Math.abs(previous.width - previous.height * activeRatio.value) > 1) fitCropToRatio()
+      notes.push('已沿用选区，请核对位置和尺寸')
+    } else {
+      initializeCrop()
+      if (previous.width && previous.height) notes.push('原选区超出画面，已重新居中，请核对选区')
+    }
+    sourceNotice.value = notes.filter(Boolean).join('。')
+  } catch (error) {
+    if (!disposed && current === previewSequence) previewError.value = error.message || '加载图片失败'
+  } finally {
+    if (current === previewSequence) previewLoading.value = false
   }
-  initializeCrop()
+}
+
+const rotateSource = (clockwise) => {
+  if (busy.value || !hasImage.value) return
+  const { x, y, width, height, imageWidth, imageHeight } = form
+  form.x = clockwise ? imageHeight - y - height : y
+  form.y = clockwise ? x : imageWidth - x - width
+  form.width = height
+  form.height = width
+  form.rotation = (form.rotation + (clockwise ? 90 : 270)) % 360
+}
+
+const swapSize = () => {
+  if (form.mode === 'size') {
+    const width = form.exactWidth
+    form.exactWidth = form.exactHeight
+    form.exactHeight = width
+  } else if (form.ratioPreset === 'custom') {
+    const width = form.ratioWidth
+    form.ratioWidth = form.ratioHeight
+    form.ratioHeight = width
+  } else {
+    form.ratioPreset = form.ratioPreset.split(':').reverse().join(':')
+  }
 }
 
 const selectDir = async () => {
-  if (!ensurePyReady()) return
-  const dir = await callApiRaw('system_pySelectDirDialog', form.outputDir)
-  if (dir) form.outputDir = dir
-}
-
-const openPath = (path) => {
-  if (!ensurePyReady() || !path) return
-  callApiRaw('system_pyOpenFile', path)
+  if (!ensurePyReady() || busy.value) return
+  selecting.value = true
+  try {
+    const dir = await callApiRaw('system_pySelectDirDialog', form.outputDir)
+    if (dir && !disposed) form.outputDir = dir
+  } catch (error) {
+    if (!disposed) ElMessage.error(error.message || '无法选择目录')
+  } finally {
+    selecting.value = false
+  }
 }
 
 const openDir = () => {
@@ -449,7 +536,7 @@ const resizeCrop = (handle, point) => {
 }
 
 const onStagePointerDown = (event) => {
-  if (!hasImage.value || (event.pointerType === 'mouse' && event.button !== 0)) return
+  if (busy.value || !hasImage.value || (event.pointerType === 'mouse' && event.button !== 0)) return
   const point = getPointFromEvent(event)
   if (!point) return
   event.preventDefault()
@@ -505,7 +592,7 @@ const onStagePointerMove = (event) => {
 
 const finishPointerInteraction = (event) => {
   if (!interaction.active || interaction.pointerId !== event.pointerId) return
-  previewHostRef.value?.releasePointerCapture?.(event.pointerId)
+  if (previewHostRef.value?.hasPointerCapture?.(event.pointerId)) previewHostRef.value.releasePointerCapture(event.pointerId)
   if (interaction.moved) normalizeManualRect('width')
   interaction.active = false
   interaction.action = ''
@@ -515,7 +602,7 @@ const finishPointerInteraction = (event) => {
 }
 
 const onSelectionKeydown = (event) => {
-  if (!hasSelection.value || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) {
+  if (busy.value || !hasSelection.value || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) {
     return
   }
   event.preventDefault()
@@ -531,51 +618,64 @@ const onSelectionKeydown = (event) => {
   normalizeManualRect()
 }
 
-const runCrop = async () => {
-  if (!ensurePyReady()) return
-  if (!form.file || !hasSelection.value) {
-    ElMessage.warning('请先选择图片并设置裁剪区域')
-    return
+const cropOptions = computed(() => {
+  const dimensions = outputSize.value ? { outputWidth: outputSize.value.width, outputHeight: outputSize.value.height } : {}
+  const dpi = outputSize.value?.dpi || form.outputDpi
+  return {
+    file: pickPath(form.file),
+    mode: 'custom',
+    ...manualRect('width'),
+    ...dimensions,
+    rotation: form.rotation,
+    sourceFingerprint: sourceFingerprint.value,
+    outputFormat: form.outputFormat,
+    ...(dpi && supportsDpi.value ? { outputDpi: dpi } : {}),
+    quality: form.quality
   }
+})
 
-  normalizeManualRect('width')
+const runCrop = async () => {
+  if (!ensurePyReady() || busy.value || !form.file || !hasSelection.value || invalidSize.value) return
+  const current = exportRevision
+  const file = form.file
+  const payload = { ...cropOptions.value, outputDir: form.outputDir }
   loading.value = true
   try {
-    const cropX = clamp(Math.round(form.x), 0, form.imageWidth - 1)
-    const cropY = clamp(Math.round(form.y), 0, form.imageHeight - 1)
-    const cropWidth = clamp(Math.round(form.width), 1, form.imageWidth - cropX)
-    const cropHeight = clamp(Math.round(form.height), 1, form.imageHeight - cropY)
-    const payload = {
-      file: pickPath(form.file),
-      mode: 'custom',
-      x: cropX,
-      y: cropY,
-      width: cropWidth,
-      height: cropHeight,
-      outputDir: form.outputDir
-    }
-    if (outputSize.value) {
-      payload.outputWidth = outputSize.value.width
-      payload.outputHeight = outputSize.value.height
-      if (outputSize.value.dpi) payload.outputDpi = outputSize.value.dpi
-    }
-
-    const { ok, data: res, message } = await pyCall('image_crop', payload)
-    if (ok) {
-      form.result = res.file || ''
-      form.generatedDir = res.outputDir || form.outputDir
-      form.resultWidth = Number(res.width) || outputSize.value?.width || cropWidth
-      form.resultHeight = Number(res.height) || outputSize.value?.height || cropHeight
-      ElMessage.success(message || '裁剪完成')
-    } else {
-      ElMessage.error(message || '裁剪失败')
-    }
+    const response = await callTaskApi('image_crop', payload, [file])
+    if (disposed || current !== exportRevision) return
+    if (!response.ok) throw new Error(response.message || '裁剪失败')
+    const data = response.data
+    form.result = data.file
+    form.generatedDir = data.outputDir
+    form.resultWidth = data.width
+    form.resultHeight = data.height
+    outputWarnings.value = data.warnings || []
+    outputAssets.value = data.outputAssets || []
+    outputTaskId.value = data.taskId || ''
+    ElMessage.success('裁剪完成')
   } catch (error) {
-    ElMessage.error(error?.message || '裁剪失败')
+    if (!disposed && current === exportRevision) ElMessage.error(error.message || '裁剪失败')
   } finally {
     loading.value = false
   }
 }
+
+function clearResult() {
+  exportRevision += 1
+  form.result = ''
+  form.generatedDir = ''
+  outputWarnings.value = []
+  outputAssets.value = []
+  outputTaskId.value = ''
+}
+
+watch(() => [form.file, form.rotation, form.x, form.y, form.width, form.height, form.outputDir, form.mode, form.preset, form.exactWidth, form.exactHeight, form.outputDpi, form.outputFormat, form.quality, form.ratioPreset, form.ratioWidth, form.ratioHeight], clearResult, { flush: 'sync' })
+watch([() => form.file, () => form.rotation], refreshPreview, { immediate: true })
+onBeforeUnmount(() => {
+  disposed = true
+  previewSequence += 1
+  exportRevision += 1
+})
 
 watch(
   () => [form.mode, form.preset, form.exactWidth, form.exactHeight, form.ratioPreset, form.ratioWidth, form.ratioHeight],
@@ -592,18 +692,19 @@ watch(
       <p>拖动选区调整位置与大小，支持证件照、固定尺寸和比例预设</p>
     </header>
 
-    <FileSelector label="源图片" description="每次处理一张图片，支持当前环境可读取的图片格式" :files="selectedFiles" :removable="true" button-text="选择图片" @select="selectImage" @remove="clearImage" />
-
-    <div class="mode-panel">
+    <FileSelector :files="selectedFiles" label="源图片" description="每次处理一张，替换图片后重新设置选区" incoming-route="image/crop" removable :disabled="busy" :sortable="false" button-text="选择图片" @select="selectImage" @update:files="receiveFiles" />
+    <el-alert v-if="previewError" type="error" :title="previewError" show-icon :closable="false" />
+    <el-alert v-else-if="sourceNotice" type="info" :title="sourceNotice" :closable="false" />
+    <div class="mode-panel" :inert="busy ? '' : undefined">
       <div class="mode-heading">
         <span>裁剪方式</span>
         <small>{{ outputLabel }}</small>
       </div>
       <el-radio-group v-model="form.mode" size="small">
-        <el-radio-button label="preset">常用预设</el-radio-button>
-        <el-radio-button label="size">具体尺寸</el-radio-button>
-        <el-radio-button label="ratio">宽高比例</el-radio-button>
-        <el-radio-button label="free">自由裁剪</el-radio-button>
+        <el-radio-button value="preset">常用预设</el-radio-button>
+        <el-radio-button value="size">具体尺寸</el-radio-button>
+        <el-radio-button value="ratio">宽高比例</el-radio-button>
+        <el-radio-button value="free">自由裁剪</el-radio-button>
       </el-radio-group>
 
       <div v-if="form.mode === 'preset'" class="preset-grid">
@@ -615,10 +716,11 @@ watch(
 
       <div v-else-if="form.mode === 'size'" class="dimension-row">
         <span class="inline-label">输出尺寸</span>
-        <el-input-number v-model="form.exactWidth" :min="1" :max="20000" controls-position="right" />
+        <el-input-number v-model="form.exactWidth" :precision="0" :min="1" :max="20000" controls-position="right" />
         <span class="multiply">×</span>
-        <el-input-number v-model="form.exactHeight" :min="1" :max="20000" controls-position="right" />
+        <el-input-number v-model="form.exactHeight" :precision="0" :min="1" :max="20000" controls-position="right" />
         <span class="unit">px</span>
+        <el-button size="small" text type="primary" @click="swapSize">互换宽高</el-button>
       </div>
 
       <div v-else-if="form.mode === 'ratio'" class="ratio-row">
@@ -627,10 +729,11 @@ watch(
           <el-option v-for="item in RATIO_OPTIONS" :key="item.value" :label="item.label" :value="item.value" />
         </el-select>
         <template v-if="form.ratioPreset === 'custom'">
-          <el-input-number v-model="form.ratioWidth" :min="1" :max="1000" controls-position="right" />
+          <el-input-number v-model="form.ratioWidth" :precision="0" :min="1" :max="1000" controls-position="right" />
           <span class="multiply">:</span>
-          <el-input-number v-model="form.ratioHeight" :min="1" :max="1000" controls-position="right" />
+          <el-input-number v-model="form.ratioHeight" :precision="0" :min="1" :max="1000" controls-position="right" />
         </template>
+        <el-button size="small" text type="primary" @click="swapSize">互换比例</el-button>
       </div>
 
       <p v-else class="free-hint">选区宽高互不锁定，可以从任意方向自由调整。</p>
@@ -640,9 +743,15 @@ watch(
       <div class="editor-toolbar">
         <div>
           <strong>裁剪预览</strong>
-          <span v-if="hasImage">{{ form.imageWidth }} × {{ form.imageHeight }} px</span>
+          <span v-if="hasImage">{{ form.imageWidth }} × {{ form.imageHeight }} px{{ form.rotation ? ' · 顺时针 ' + form.rotation + '°' : '' }}</span>
         </div>
-        <el-button size="small" :disabled="!hasImage" @click="initializeCrop"> 重新居中 </el-button>
+        <div class="crop-actions">
+          <el-button v-if="form.file" text size="small" :disabled="busy" @click="refreshPreview">重新读图</el-button>
+          <el-button size="small" :disabled="busy || !hasImage" @click="rotateSource(false)">左转 90°</el-button>
+          <el-button size="small" :disabled="busy || !hasImage" @click="rotateSource(true)">右转 90°</el-button>
+          <el-button size="small" :disabled="busy || !hasImage" @click="initializeCrop()">重新居中</el-button>
+          <el-button size="small" :disabled="busy || !hasImage" @click="initializeCrop(1)">最大选区</el-button>
+        </div>
       </div>
 
       <div v-if="!form.previewUrl" class="empty-editor">
@@ -652,7 +761,7 @@ watch(
 
       <div v-else class="stage-shell">
         <div ref="previewHostRef" class="crop-stage" @pointerdown="onStagePointerDown" @pointermove="onStagePointerMove" @pointerup="finishPointerInteraction" @pointercancel="finishPointerInteraction">
-          <img :src="form.previewUrl" class="preview-image" alt="待裁剪图片预览" draggable="false" @load="onPreviewLoaded" />
+          <img :src="form.previewUrl" class="preview-image" alt="待裁剪图片预览" draggable="false" />
           <div v-if="hasSelection" class="crop-selection" :style="selectionStyle" tabindex="0" aria-label="裁剪区域，可拖动位置或使用方向键微调" @keydown="onSelectionKeydown">
             <i class="grid-line vertical first" />
             <i class="grid-line vertical second" />
@@ -664,10 +773,10 @@ watch(
         </div>
       </div>
 
-      <p class="editor-hint">拖动框移动选区，拖动八个控制点缩放；在选区外拖动可重新绘制。方向键可微调，Shift + 方向键每次移动 10 px。</p>
+      <p class="editor-hint">拖动选区或八个控制点，框外拖动可重画。方向键微调，Shift + 方向键每次移动 10 px。</p>
     </div>
 
-    <div class="precision-panel">
+    <div v-if="hasImage" class="precision-panel" :inert="busy ? '' : undefined">
       <div class="precision-heading">
         <div>
           <strong>精确调整选区</strong>
@@ -677,35 +786,64 @@ watch(
       <div class="coordinate-grid">
         <label>
           <span>X</span>
-          <el-input-number v-model="form.x" :min="0" :max="Math.max(0, form.imageWidth - 1)" :disabled="!hasImage" controls-position="right" @change="normalizeManualRect('x')" />
+          <el-input-number v-model="form.x" :precision="0" :min="0" :max="Math.max(0, form.imageWidth - 1)" :disabled="!hasImage" controls-position="right" @change="normalizeManualRect('x')" />
         </label>
         <label>
           <span>Y</span>
-          <el-input-number v-model="form.y" :min="0" :max="Math.max(0, form.imageHeight - 1)" :disabled="!hasImage" controls-position="right" @change="normalizeManualRect('y')" />
+          <el-input-number v-model="form.y" :precision="0" :min="0" :max="Math.max(0, form.imageHeight - 1)" :disabled="!hasImage" controls-position="right" @change="normalizeManualRect('y')" />
         </label>
         <label>
           <span>宽</span>
-          <el-input-number v-model="form.width" :min="1" :max="Math.max(1, form.imageWidth)" :disabled="!hasImage" controls-position="right" @change="normalizeManualRect('width')" />
+          <el-input-number v-model="form.width" :precision="0" :min="1" :max="Math.max(1, form.imageWidth)" :disabled="!hasImage" controls-position="right" @change="normalizeManualRect('width')" />
         </label>
         <label>
           <span>高</span>
-          <el-input-number v-model="form.height" :min="1" :max="Math.max(1, form.imageHeight)" :disabled="!hasImage" controls-position="right" @change="normalizeManualRect('height')" />
+          <el-input-number v-model="form.height" :precision="0" :min="1" :max="Math.max(1, form.imageHeight)" :disabled="!hasImage" controls-position="right" @change="normalizeManualRect('height')" />
         </label>
       </div>
     </div>
 
-    <el-form :model="form" label-width="92px" class="output-form">
+    <el-alert v-if="invalidSize" type="error" :title="invalidSize" :closable="false" />
+    <el-alert v-else-if="upscaling" type="warning" title="选区像素小于输出尺寸，放大后细节可能不够清晰。" :closable="false" />
+    <el-form :model="form" label-width="100px" class="output-form" :disabled="busy" @submit.prevent>
+      <el-form-item label="输出格式">
+        <div class="field-row">
+          <el-select v-model="form.outputFormat" aria-label="裁剪输出格式">
+            <el-option label="沿用原图格式" value="original" />
+            <el-option v-for="item in outputFormats" :key="item.value" :label="item.label" :value="item.value" />
+          </el-select>
+          <span v-if="['jpg', 'jpeg', 'bmp'].includes(actualFormat)">不支持透明，透明处以白色填充</span>
+          <span v-if="['ico', 'icns'].includes(actualFormat)">图标使用方形画布，如需指定尺寸请选择 PNG 或 JPEG。</span>
+        </div>
+      </el-form-item>
+      <el-form-item v-if="['jpg', 'jpeg', 'webp', 'avif'].includes(actualFormat)" label="输出质量">
+        <el-slider v-model="form.quality" :min="1" :max="100" show-input />
+      </el-form-item>
+      <el-form-item v-if="outputSize?.dpi && !supportsDpi" label="打印分辨率">
+        <span>所选格式不写入 DPI，如需 {{ outputSize.dpi }} DPI 请选择 PNG、JPEG 或 TIFF。</span>
+      </el-form-item>
+      <el-form-item v-else-if="supportsDpi" label="打印分辨率">
+        <span v-if="outputSize?.dpi">{{ outputSize.dpi }} DPI</span>
+        <div v-else class="field-row">
+          <el-switch :model-value="!!form.outputDpi" active-text="写入 DPI" @change="form.outputDpi = $event ? 300 : 0" />
+          <el-input-number v-if="form.outputDpi" v-model="form.outputDpi" :min="72" :max="1200" :precision="0" controls-position="right" />
+          <span>不改变像素尺寸</span>
+        </div>
+      </el-form-item>
       <el-form-item label="输出目录">
         <div class="field-row">
-          <el-input v-model="form.outputDir" placeholder="留空自动创建" readonly />
+          <el-input v-model="form.outputDir" :title="form.outputDir" placeholder="默认在原图旁创建 image_crop" readonly />
           <el-button @click="selectDir">选目录</el-button>
+          <el-button v-if="form.outputDir" text @click="form.outputDir = ''">恢复默认</el-button>
         </div>
       </el-form-item>
       <el-form-item>
-        <el-button type="primary" :loading="loading" :disabled="!hasSelection" @click="runCrop"> 导出裁剪图片 </el-button>
+        <el-button type="primary" :loading="loading" :disabled="!hasSelection || !!invalidSize" @click="runCrop"> 导出裁剪图片 </el-button>
       </el-form-item>
     </el-form>
 
+    <ImageEffectPreview v-if="hasSelection && !invalidSize" method="image_crop" :disabled="busy" :options="cropOptions" />
+    <el-alert v-for="warning in outputWarnings" :key="warning" type="warning" :title="warning" :closable="false" />
     <ResultTable
       v-if="resultItems.length"
       title="裁剪输出"
@@ -720,6 +858,7 @@ watch(
         <el-button text type="primary" @click="openDir">打开目录</el-button>
       </template>
     </ResultTable>
+    <ResultActions v-if="outputAssets.length" :assets="outputAssets" :source-task-id="outputTaskId" />
   </section>
 </template>
 
@@ -792,14 +931,14 @@ watch(
 }
 
 .preset-card:hover {
-  border-color: rgba(43, 111, 255, 0.45);
+  border-color: var(--el-color-primary-light-5);
   background: var(--ppx-bg-hover);
 }
 
 .preset-card.active {
-  border-color: #2b6fff;
-  background: rgba(43, 111, 255, 0.1);
-  box-shadow: 0 0 0 1px rgba(43, 111, 255, 0.12);
+  border-color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+  box-shadow: 0 0 0 1px var(--el-color-primary-light-8);
 }
 
 .preset-card strong {
@@ -847,6 +986,27 @@ watch(
   overflow: hidden;
 }
 
+.editor-toolbar,
+.crop-actions {
+  flex-wrap: wrap;
+}
+.crop-actions :deep(.el-button) {
+  margin-left: 0;
+}
+.output-form .field-row {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.output-form .field-row > .el-input {
+  flex: 1 1 170px;
+}
+.output-form .field-row > .el-select {
+  width: 160px;
+}
+.output-form span {
+  color: var(--ppx-text-muted);
+  font-size: 12px;
+}
 .editor-toolbar {
   padding: 12px 14px;
   border-bottom: 1px solid var(--ppx-glass-border);
@@ -926,7 +1086,7 @@ watch(
   position: absolute;
   box-sizing: border-box;
   border: 2px solid #ffffff;
-  outline: 1px solid rgba(43, 111, 255, 0.95);
+  outline: 1px solid var(--el-color-primary);
   box-shadow: 0 0 0 9999px rgba(5, 9, 18, 0.58);
   cursor: move;
   line-height: normal;
@@ -995,7 +1155,7 @@ watch(
   height: 12px;
   border: 2px solid #fff;
   border-radius: 2px;
-  background: #2b6fff;
+  background: var(--el-color-primary);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
 }
 

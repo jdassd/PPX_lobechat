@@ -1,5 +1,8 @@
 <script setup>
 import { ref } from 'vue'
+import { useExitNotice } from '@/composables/useExitNotice'
+
+const syncExitNotice = useExitNotice()
 
 const emit = defineEmits(['minimize', 'close'])
 
@@ -13,10 +16,11 @@ const handleMinimize = () => {
   }
 }
 
-const handleClose = () => {
+const handleClose = async () => {
   emit('close')
   if (window.pywebview && window.pywebview.api) {
-    window.pywebview.api.close_window()
+    await syncExitNotice()
+    await window.pywebview.api.close_window()
   }
 }
 </script>
@@ -40,26 +44,14 @@ const handleClose = () => {
 
     <!-- 窗口控制按钮 -->
     <div class="titlebar-controls">
-      <button
-        class="titlebar-btn minimize-btn"
-        @click="handleMinimize"
-        @mouseenter="isMinimizeHovered = true"
-        @mouseleave="isMinimizeHovered = false"
-        aria-label="最小化"
-      >
+      <button class="titlebar-btn minimize-btn" aria-label="最小化" @click="handleMinimize" @mouseenter="isMinimizeHovered = true" @mouseleave="isMinimizeHovered = false">
         <svg width="12" height="12" viewBox="0 0 12 12" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <line x1="2" y1="6" x2="10" y2="6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          <line x1="2" y1="6" x2="10" y2="6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
         </svg>
       </button>
-      <button
-        class="titlebar-btn close-btn"
-        @click="handleClose"
-        @mouseenter="isCloseHovered = true"
-        @mouseleave="isCloseHovered = false"
-        aria-label="关闭"
-      >
+      <button class="titlebar-btn close-btn" aria-label="关闭" @click="handleClose" @mouseenter="isCloseHovered = true" @mouseleave="isCloseHovered = false">
         <svg width="12" height="12" viewBox="0 0 12 12" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          <path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
         </svg>
       </button>
     </div>

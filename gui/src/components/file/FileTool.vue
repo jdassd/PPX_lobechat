@@ -1,4 +1,5 @@
 <script setup>
+import { ref } from 'vue'
 import ToolWorkspace from '@/components/shared/ToolWorkspace.vue'
 import { useInitialTab } from '@/composables/useInitialTab'
 import SearchPanel from './parts/SearchPanel.vue'
@@ -23,6 +24,11 @@ const TABS = [
 
 const props = defineProps({ initialTab: { type: String, default: '' } })
 const activeTab = useInitialTab(TABS, () => props.initialTab, 'search')
+const recyclePanel = ref(null)
+const showRecycled = (batch) => {
+  activeTab.value = 'recycle'
+  recyclePanel.value?.showBatch(batch)
+}
 </script>
 
 <template>
@@ -30,8 +36,8 @@ const activeTab = useInitialTab(TABS, () => props.initialTab, 'search')
     <SearchPanel v-show="activeTab === 'search'" />
     <ClassifyPanel v-show="activeTab === 'classify'" />
     <CopyPanel v-show="activeTab === 'copy'" />
-    <DeletePanel v-show="activeTab === 'delete'" />
-    <RecyclePanel v-show="activeTab === 'recycle'" />
+    <DeletePanel v-show="activeTab === 'delete'" @recycle="showRecycled" />
+    <RecyclePanel v-show="activeTab === 'recycle'" ref="recyclePanel" />
     <RenamePanel v-show="activeTab === 'rename'" />
     <DedupPanel v-show="activeTab === 'dedup'" />
     <ArchivePanel v-show="activeTab === 'archive'" />

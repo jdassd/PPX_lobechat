@@ -1,10 +1,10 @@
 <template>
-  <ToolWorkspace v-model="activeTab" :tabs="TABS" accent="#e0533d">
+  <ToolWorkspace v-model="activeTab" class="pdf-workspace" :tabs="TABS" accent="#e0533d">
     <ScanPanel v-show="activeTab === 'scan'" />
     <CompressPanel v-show="activeTab === 'compress'" />
     <MergePanel v-show="activeTab === 'merge'" />
-    <SplitPanel v-show="activeTab === 'split'" @switch-tab="activeTab = $event" />
-    <CutPanel v-show="activeTab === 'cut'" @switch-tab="activeTab = $event" />
+    <SplitPanel v-show="activeTab === 'split'" @switch-tab="continueWith" />
+    <CutPanel v-show="activeTab === 'cut'" @switch-tab="continueWith" />
     <ExtractTextPanel v-show="activeTab === 'text'" />
     <OcrPanel v-show="activeTab === 'ocr'" source-type="pdf" />
     <ExtractImagesPanel v-show="activeTab === 'images'" />
@@ -12,11 +12,8 @@
     <SecurityPanel v-show="activeTab === 'security'" />
     <CajPanel v-show="activeTab === 'caj'" />
 
-    <section v-if="shared.logs.length" class="log-panel">
-      <header>
-        <h4>最近操作</h4>
-        <p>保留最近 8 条，便于定位输出目录</p>
-      </header>
+    <details v-if="shared.logs.length" class="log-panel">
+      <summary>最近操作（{{ shared.logs.length }}）</summary>
       <el-timeline>
         <el-timeline-item v-for="item in shared.logs" :key="item.id" :timestamp="item.time" :type="item.type" size="large">
           <div class="log-entry">
@@ -26,7 +23,7 @@
           </div>
         </el-timeline-item>
       </el-timeline>
-    </section>
+    </details>
   </ToolWorkspace>
 </template>
 
@@ -35,6 +32,7 @@ import { provide, reactive } from 'vue'
 import OcrPanel from '@/components/shared/OcrPanel.vue'
 import ToolWorkspace from '@/components/shared/ToolWorkspace.vue'
 import { useInitialTab } from '@/composables/useInitialTab'
+import { getDraft } from '@/utils/workspace'
 import { usePdfApi } from './parts/usePdfApi'
 import ScanPanel from './parts/ScanPanel.vue'
 import CompressPanel from './parts/CompressPanel.vue'
@@ -64,13 +62,21 @@ const TABS = [
 const props = defineProps({ initialTab: { type: String, default: '' } })
 const activeTab = useInitialTab(TABS, () => props.initialTab, 'compress')
 
-// 全局共享：loading 为唯一开关，logs 显示在底部统一日志面板，需跨所有子面板共享。
+// Only an explicit cross-panel action carries the selected file and its origin.
+const continueWith = (tab, file) => {
+  const target = getDraft(tab === 'cut' ? 'pdf/parts/CutPanel/form' : 'pdf/parts/SplitPanel/form')
+  if (file && target) {
+    target.file = file
+    target.password = ''
+  }
+  activeTab.value = tab
+}
+
 const shared = reactive({
   loading: false,
   logs: []
 })
 
-// 共享的 PDF 调用层（封装 callApi / 文件目录选择 / 打开文件等），下沉给各子面板复用。
 const pdfApi = usePdfApi(shared)
 const { openPath } = pdfApi
 
@@ -79,22 +85,71 @@ provide('pdfShared', shared)
 </script>
 
 <style scoped>
+.pdf-workspace :deep(.form-inner) {
+  container-type: inline-size;
+}
+.pdf-workspace :deep(.panel-header-flex) {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.pdf-workspace :deep(.pdf-note) {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ppx-text-secondary);
+}
+.pdf-workspace :deep(.pdf-range) {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  max-width: 360px;
+  gap: 8px;
+  align-items: center;
+}
+.pdf-workspace :deep(.pdf-range .el-input-number) {
+  min-width: 0;
+  flex: 1 1 0;
+}
+.pdf-workspace :deep(.el-form-item__content) {
+  row-gap: 6px;
+  min-width: 0;
+}
+.pdf-workspace :deep(.el-radio-group) {
+  max-width: 100%;
+  row-gap: 6px;
+}
+@container (max-width: 540px) {
+  .pdf-workspace :deep(.panel .el-form-item) {
+    display: block;
+  }
+  .pdf-workspace :deep(.panel .el-form-item__label) {
+    display: block;
+    width: auto !important;
+    height: auto;
+    padding: 0 0 5px;
+    line-height: 1.4;
+  }
+  .pdf-workspace :deep(.panel .el-form-item__label:empty) {
+    display: none;
+  }
+  .pdf-workspace :deep(.panel .el-form-item__content) {
+    margin-left: 0 !important;
+  }
+}
 .log-panel {
   margin-top: 20px;
   padding-top: 20px;
   border-top: 1px solid var(--ppx-glass-border);
 }
-.log-panel header {
-  margin-bottom: 12px;
-}
-.log-panel header h4 {
-  margin: 0;
-  color: var(--ppx-text-primary);
-}
-.log-panel header p {
-  margin: 4px 0 0;
-  color: var(--ppx-text-muted);
+.log-panel summary {
+  cursor: pointer;
+  color: var(--ppx-text-secondary);
   font-size: 13px;
+}
+.log-panel[open] summary {
+  margin-bottom: 14px;
 }
 .log-entry {
   display: flex;

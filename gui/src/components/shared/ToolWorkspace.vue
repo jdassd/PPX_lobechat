@@ -8,25 +8,48 @@
      - tabs: [{ name, label, icon? }]
      - 内容用 v-show 切换以保留各 panel 的内部状态。 -->
 <script setup>
-defineProps({
+import { nextTick, onActivated, onMounted, ref, watch } from 'vue'
+
+const props = defineProps({
   modelValue: { type: String, required: true },
   tabs: { type: Array, required: true },
   accent: { type: String, default: 'var(--accent)' },
   contentWidth: { type: String, default: '1040px' }
 })
 const emit = defineEmits(['update:modelValue'])
+const formArea = ref(null)
+const tabList = ref(null)
+const positions = new Map()
+const revealTab = () => {
+  if (!tabList.value?.isConnected) return
+  tabList.value.querySelector('[aria-current="page"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}
+// Deep links may set the active tab before mount or reuse a cached selection.
+onMounted(revealTab)
+onActivated(revealTab)
+watch(
+  () => props.modelValue,
+  (name, previous) => {
+    if (formArea.value) positions.set(previous, formArea.value.scrollTop)
+    nextTick(() => {
+      if (name !== props.modelValue) return
+      if (formArea.value) formArea.value.scrollTop = positions.get(name) || 0
+      revealTab()
+    })
+  }
+)
 </script>
 
 <template>
   <div class="ws" :style="{ '--accent': accent }">
-    <nav class="subtabs" aria-label="子功能">
+    <nav ref="tabList" class="subtabs" aria-label="子功能">
       <button v-for="t in tabs" :key="t.name" class="subtab" :class="{ on: t.name === modelValue }" :aria-current="t.name === modelValue ? 'page' : undefined" @click="emit('update:modelValue', t.name)">
         <el-icon v-if="t.icon" :size="16" class="subtab-ico"><component :is="t.icon" /></el-icon>
         <span>{{ t.label }}</span>
       </button>
     </nav>
 
-    <div class="form-area">
+    <div ref="formArea" class="form-area">
       <div class="form-inner" :style="{ maxWidth: contentWidth }">
         <slot />
       </div>
@@ -36,6 +59,7 @@ const emit = defineEmits(['update:modelValue'])
 
 <style scoped>
 .ws {
+  container-type: inline-size;
   display: flex;
   height: 100%;
   min-height: 0;
@@ -93,6 +117,19 @@ const emit = defineEmits(['update:modelValue'])
 .form-inner {
   width: 100%;
   margin: 0 auto;
+}
+@container (max-width: 735px) {
+  .subtabs {
+    width: 136px;
+    padding-inline: 6px;
+  }
+  .subtab {
+    font-size: 12px;
+    padding: 9px 7px;
+  }
+  .form-area {
+    padding: 16px;
+  }
 }
 @media (max-width: 760px) {
   .ws {

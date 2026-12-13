@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import struct
 
-import fitz
+from api.core.pdf_access import open_pdf
 
 _OBJECT_RE = re.compile(rb"(?:\A|[\r\n])(\d+)\s+0\s+obj\b(.*?)endobj", re.S)
 _PARENT_RE = re.compile(rb"/Parent\s+(\d+)\s+\d+\s+R\b")
@@ -127,7 +127,7 @@ def caj_to_pdf_bytes(data: bytes) -> bytes:
     else:
         pdf_data, expected_pages = _extract_embedded_pdf(data)
     try:
-        with fitz.open(stream=pdf_data, filetype='pdf') as document:
+        with open_pdf(stream=pdf_data, filetype='pdf') as document:
             if document.is_encrypted:
                 raise ValueError('加密的 PDF 内容无法从 CAJ 中转换')
             actual_pages = document.page_count
@@ -135,7 +135,7 @@ def caj_to_pdf_bytes(data: bytes) -> bytes:
                 raise ValueError(f'PDF 页面树修复失败（CAJ 记录 {expected_pages} 页，实际读取 {actual_pages} 页）')
             output = document.tobytes(garbage=4, deflate=True)
         # Reopen the result before publishing so malformed output never escapes.
-        with fitz.open(stream=output, filetype='pdf') as verified:
+        with open_pdf(stream=output, filetype='pdf') as verified:
             if verified.page_count != actual_pages:
                 raise ValueError('PDF 输出校验失败：页面数量不一致')
         return output

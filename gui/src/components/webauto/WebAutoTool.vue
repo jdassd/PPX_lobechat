@@ -3,11 +3,13 @@
      通过顶部步骤条带用户走完：环境准备 → 点选内容 → 配置字段 → 导出设置 → 运行结果。
      全部后端调用走 @/utils/pyapi 封装；所有定时器在 onUnmounted 清理。 -->
 <script setup>
-import { useDraft } from '../../utils/workspace'
+import { pendingWebResult, useDraft } from '../../utils/workspace'
+import WebResultPanel from './WebResultPanel.vue'
 import { reactive, ref, computed, onUnmounted, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Monitor, Pointer, Setting, Download, VideoPlay, CircleClose, Files, FolderOpened, Loading, CircleCheck } from '@element-plus/icons-vue'
-import { callApi as pyCall, callApiRaw, hasPyApi } from '@/utils/pyapi'
+import { Monitor, Pointer, Setting, Download, VideoPlay, CircleClose, Files, Loading, CircleCheck } from '@element-plus/icons-vue'
+import { callApi as pyCall, callApiRaw, callObservedTaskApi, hasPyApi } from '@/utils/pyapi'
+import { tasks } from '@/utils/taskCenter'
 
 /* ============================================================
  * 步骤定义
@@ -23,23 +25,31 @@ const activeStep = ref(STEP.ENV)
 const sample = ref(null)
 const sampleError = ref('')
 const sampling = ref(false)
+const usableSample = (data) => !data?.partial && data?.success !== false && Array.isArray(data?.rows) && data.rows.some((row) => Object.values(row || {}).some((value) => String(value ?? '').trim()))
+const sampleAccepted = computed(() => !sampling.value && !sampleError.value && Boolean(sample.value?.sampleRevision) && usableSample(sample.value))
+let sampleRevision = 0
 const validateSample = async () => {
+  if (sampling.value) return
+  if (fieldError.value) return ElMessage.warning(fieldError.value)
+  const revision = ++sampleRevision
   sampling.value = true
+  sample.value = null
   sampleError.value = ''
   try {
     const response = await pyCall('webauto_collect_preview', buildCollectOptions())
-    if (!response.ok) {
-      sampleError.value = response.message || '读取样本失败，请检查网页和采集配置后重试'
+    if (revision !== sampleRevision) return
+    if (!response.ok || response.data?.partial || response.data?.success === false) {
+      sampleError.value = response.data?.error || response.message || '读取样本失败，请检查网页和采集配置后重试'
+      return
+    }
+    if (!usableSample(response.data)) {
+      sampleError.value = '样本中没有有效内容，请确认列表已加载并重新检查点选字段。'
       return
     }
     sample.value = response.data
-    if (!response.data?.rows?.length) {
-      sampleError.value = '当前页面没有采集到数据。请确认目标列表已加载，且登录或安全验证未阻止访问，再检查点选字段。'
-      return
-    }
-    ElMessage.success('已读取当前页的前 10 条样本，请核对字段')
+    ElMessage.success('已读取 ' + response.data.rows.length + ' 行样本，请核对字段')
   } catch (error) {
-    sampleError.value = error?.message || '读取样本失败，请检查网页和采集配置后重试'
+    if (revision === sampleRevision) sampleError.value = error?.message || '读取样本失败，请检查网页和采集配置后重试'
   } finally {
     sampling.value = false
   }
@@ -79,16 +89,12 @@ const clearTimer = (key) => {
 const clearAllTimers = () => {
   Object.keys(timers).forEach(clearTimer)
 }
-// 离开本工具时，关闭可能仍开着的浏览器会话，避免残留进程
+let sessionRevision = 0
 onUnmounted(() => {
+  sessionRevision++
+  sampleRevision++
   clearAllTimers()
-  if (hasPyApi()) {
-    try {
-      pyCall('webauto_pick_cancel')
-    } catch (e) {
-      /* 忽略：卸载阶段的清理失败无影响 */
-    }
-  }
+  if (hasPyApi() && (pick.active || pick.starting)) pyCall('webauto_pick_cancel').catch(() => {})
 })
 
 /* ============================================================
@@ -150,7 +156,6 @@ const loadSources = async () => {
 
 // 检测后端状态
 const checkEnv = async () => {
-  if (!ensurePyReady()) return
   env.loading = true
   env.checkError = ''
   env.checked = false
@@ -171,7 +176,7 @@ const checkEnv = async () => {
   } finally {
     env.loading = false
     // 已就绪则直接进入下一步
-    if (env.checked && env.installed) activeStep.value = STEP.PICK
+    if (activeStep.value === STEP.ENV && env.checked && env.installed) activeStep.value = STEP.PICK
   }
 }
 
@@ -244,7 +249,8 @@ const pick = reactive({
   starting: false, // 点击“打开浏览器”后的过渡态
   active: false, // 点选会话是否进行中
   state: null, // webauto_pick_state 的原始 data
-  finishing: false, // 完成选取 loading
+  finishing: false,
+  closing: false,
   startError: '',
   pollFailures: 0
 })
@@ -257,6 +263,7 @@ const pickDetailActive = computed(() => !!pick.state?.detailActive)
 const pickDetailFields = computed(() => pick.state?.detailFields || [])
 const pickErrorSummary = computed(() => {
   const message = String(pick.startError || '')
+  if (message.includes('关闭') || message.includes('已有')) return message
   if (/executable doesn't exist|browser.*(missing|not found)|chromium.*(missing|not found)/i.test(message)) {
     return '浏览器内核文件缺失或不可用，请重新检测环境并按提示下载。'
   }
@@ -265,7 +272,8 @@ const pickErrorSummary = computed(() => {
 
 // 打开浏览器开始点选
 const startPick = async () => {
-  if (!ensurePyReady()) return
+  if (!ensurePyReady() || pick.active || pick.starting || pick.closing) return
+  const revision = ++sessionRevision
   if (!pick.url.trim()) {
     ElMessage.warning('请先填写要采集的网址')
     return
@@ -275,6 +283,10 @@ const startPick = async () => {
   pick.pollFailures = 0
   try {
     const { ok, message } = await pyCall('webauto_pick_start', { url: pick.url.trim() })
+    if (revision !== sessionRevision) {
+      if (ok) pyCall('webauto_pick_cancel').catch(() => {})
+      return
+    }
     if (!ok) {
       pick.startError = message || '浏览器启动失败，请检查环境后重试'
       return
@@ -292,9 +304,14 @@ const startPick = async () => {
 // 轮询点选状态
 const pollPick = () => {
   clearTimer('pick')
+  const revision = sessionRevision
+  let waiting = false
   timers.pick = setInterval(async () => {
+    if (waiting || revision !== sessionRevision || pick.finishing) return
+    waiting = true
     try {
       const { ok, data } = await pyCall('webauto_pick_state')
+      if (revision !== sessionRevision || pick.finishing || pick.closing) return
       if (!ok || !data) {
         pick.pollFailures += 1
         if (pick.pollFailures >= 3) {
@@ -313,23 +330,25 @@ const pollPick = () => {
         return
       }
       // 用户在浏览器里点了“完成” → 自动收尾
-      if (data.done) {
+      if (data.done && data.active) {
         clearTimer('pick')
         await finishPick()
       }
-      // 浏览器被关掉等导致会话失效
-      if (data.active === false && !data.done) {
+      if (data.active === false) {
         clearTimer('pick')
         pick.active = false
         pick.startError = '点选浏览器已关闭，请重新打开后再试。'
       }
     } catch (e) {
+      if (revision !== sessionRevision) return
       pick.pollFailures += 1
       if (pick.pollFailures >= 3) {
         clearTimer('pick')
         pick.active = false
         pick.startError = e?.message || '无法读取浏览器点选状态，请检查桌面客户端连接后重试。'
       }
+    } finally {
+      waiting = false
     }
   }, 800)
 }
@@ -337,11 +356,13 @@ const pollPick = () => {
 // 完成选取 → 拉取 config
 const finishPick = async () => {
   if (!ensurePyReady()) return
-  if (pick.finishing) return
+  if (pick.finishing || pick.closing || !pick.active) return
+  const revision = ++sessionRevision
   pick.finishing = true
   clearTimer('pick')
   try {
     const { ok, data, message } = await pyCall('webauto_pick_finish')
+    if (revision !== sessionRevision) return
     if (!ok || !data?.config) {
       ElMessage.error(message || '完成选取失败，请重试')
       return
@@ -358,28 +379,42 @@ const finishPick = async () => {
   }
 }
 
-// 取消点选
+// 只在后台已释放原窗口后允许继续。过期的轮询不能覆盖新会话。
 const cancelPick = async () => {
+  if (pick.closing || pick.starting || !ensurePyReady()) return false
   clearTimer('pick')
-  pick.active = false
-  pick.state = null
+  const revision = ++sessionRevision
+  pick.closing = true
   pick.startError = ''
-  if (!hasPyApi()) return
+  sampleRevision++
+  sample.value = null
   try {
-    await pyCall('webauto_pick_cancel')
-  } catch (e) {
-    /* 忽略：取消失败不影响用户 */
+    let state = await pyCall('webauto_pick_cancel')
+    while (state.ok && state.data?.closing) {
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      if (revision !== sessionRevision) return false
+      state = await pyCall('webauto_pick_state')
+    }
+    if (revision !== sessionRevision) return false
+    if (!state.ok || state.data?.active) throw new Error(state.message || '点选窗口尚未关闭，请重试')
+    pick.active = false
+    pick.state = null
+    return true
+  } catch (error) {
+    pick.startError = error?.message || '关闭点选窗口失败，请重试'
+    ElMessage.error(pick.startError)
+    return false
+  } finally {
+    pick.closing = false
   }
 }
 
 const retryPick = async () => {
-  await cancelPick()
-  await startPick()
+  if (await cancelPick()) await startPick()
 }
 
-// 清理失效点选会话后重新检测环境；不改网址或已保存的采集配置。
 const recoverPickEnvironment = async () => {
-  await cancelPick()
+  if (!(await cancelPick())) return
   activeStep.value = STEP.ENV
   await checkEnv()
 }
@@ -400,10 +435,11 @@ const config = useDraft('webauto/WebAutoTool/config', {
 watch(
   config,
   () => {
+    sampleRevision++
     sample.value = null
     sampleError.value = ''
   },
-  { deep: true }
+  { deep: true, flush: 'sync' }
 )
 const applyConfig = (cfg) => {
   config.url = cfg.url || pick.url || ''
@@ -444,68 +480,63 @@ const removeDetailField = (idx) => {
 const linkFieldOptions = computed(() =>
   config.fields
     .filter((f) => f.attr === 'href')
-    .map((f) => f.name)
+    .map((f) => f.name.trim())
     .filter(Boolean)
+)
+// 链接列更名时保留用户已选的详情入口。
+watch(
+  () => config.fields.map(({ id, name, attr }) => ({ id, name: name.trim(), attr })),
+  (next, previous) => {
+    const source = previous.find((item) => item.attr === 'href' && item.name === config.detail.linkField)
+    if (!source?.id) return
+    const renamed = next.find((item) => item.id === source.id && item.attr === 'href')
+    config.detail.linkField = renamed?.name || ''
+  }
 )
 
 // 校验字段配置
 // 注意：列表块（container）是可选的——后端无容器时会把整页当作 1 条记录采集，
 // 点选工具条也提示“未选（整页当 1 条）”，故此处不强制要求 container。
-const fieldsValid = computed(() => {
-  if (!config.fields.length) return false
-  return config.fields.every((f) => f.name.trim())
+const fieldError = computed(() => {
+  if (!config.fields.length) return '请至少选择一个字段'
+  if (config.detail.enabled && !linkFieldOptions.value.includes(config.detail.linkField)) return '请选择有效的详情链接字段'
+  if (config.detail.enabled && !config.detail.fields.length) return '请先点选详情字段或关闭详情采集'
+  const fields = config.detail.enabled ? [...config.fields, ...config.detail.fields] : config.fields
+  const names = fields.map((item) => item.name.trim().toLowerCase())
+  if (names.some((name) => !name)) return '请为每个字段填写名称'
+  if (new Set(names).size !== names.length) return '列表和详情中的字段不能重名，否则会覆盖数据'
+  return ''
 })
-
+const sampleEmpty = computed(() => (sample.value?.columns || []).filter((column) => sample.value.rows.every((row) => !String(row[column] ?? '').trim())))
 const goExport = () => {
-  if (!fieldsValid.value) {
-    ElMessage.warning('请至少选择一个字段，并给每个字段填写名称')
-    return
+  if (fieldError.value) return ElMessage.warning(fieldError.value)
+  if (!sampleAccepted.value) return ElMessage.warning('请先验证采集样本')
+  if (run.done && (run.page > 1 || lastConfiguration !== JSON.stringify(buildCollectOptions()))) {
+    Object.assign(run, { resultId: '', columns: [], rows: [], error: '', done: false, outputPath: '', total: 0, page: 0, success: false })
   }
-  if (config.detail.enabled && !config.detail.linkField) {
-    ElMessage.warning('开启了详情页采集，请选择用哪个链接进入详情页')
-    return
-  }
-  if (!sample.value?.rows?.length) return ElMessage.warning('请先验证采集样本')
   activeStep.value = STEP.RUN
 }
-
-/* ============================================================
- * 步骤 3 —— 导出设置
- * ============================================================ */
-const exportCfg = useDraft('webauto/WebAutoTool/exportCfg', {
-  format: 'excel', // 'excel' | 'word'
-  outputDir: '',
-  fileName: '采集结果'
-})
-
-const selectOutputDir = async () => {
-  if (!ensurePyReady()) return
-  try {
-    const dir = await callApiRaw('system_pySelectDirDialog', exportCfg.outputDir)
-    if (dir) exportCfg.outputDir = dir
-  } catch (e) {
-    ElMessage.error(e?.message || '选择目录失败')
-  }
+const selectedResult = ref('')
+const previousStep = ref(STEP.ENV)
+const canReview = computed(() => !sampling.value && !env.installing && !run.starting && !run.running && !run.stopping && !pick.closing && !pick.starting && !(pick.active && activeStep.value === STEP.PICK))
+const reviewResult = (id = '') => {
+  if (!canReview.value) return ElMessage.info('当前操作完成后可查看已保存的结果')
+  if (activeStep.value !== STEP.EXPORT) previousStep.value = activeStep.value
+  selectedResult.value = id
+  activeStep.value = STEP.EXPORT
 }
-
-const exportValid = computed(() => !!exportCfg.outputDir && !!exportCfg.fileName.trim())
-
-const goRun = async () => {
-  if (!exportValid.value) {
-    ElMessage.warning('请填写输出目录和文件名')
-    return
-  }
-  const response = await pyCall('webauto_export', { resultId: run.resultId, format: exportCfg.format, outputDir: exportCfg.outputDir, fileName: exportCfg.fileName })
-  if (!response.ok) return ElMessage.error(response.message)
-  run.outputPath = response.data.outputPath
-  ElMessage.success('结果已导出')
+const backToCollection = () => {
+  activeStep.value = previousStep.value === STEP.ENV && env.installed ? STEP.PICK : previousStep.value
 }
+let lastConfiguration = ''
 
 /* ============================================================
  * 步骤 4 —— 运行与结果
  * ============================================================ */
 const run = reactive({
   requestedAt: 0,
+  taskId: '',
+  queued: false,
   resultId: '',
   starting: false,
   running: false,
@@ -519,10 +550,13 @@ const run = reactive({
   outputPath: '',
   error: ''
 })
+const queueTask = computed(() => (run.taskId ? tasks.value.find((task) => task.id === run.taskId) : null))
+const waitingInQueue = computed(() => run.queued && (!run.taskId || queueTask.value?.status === 'queued'))
 
 // 组装采集选项：只传可编辑项（字段名/类型、翻页与详情开关、上限、导出）。
 // 选择器全部由后端从同一浏览器会话的点选状态里取，无需前端来回传递。
 const buildCollectOptions = () => ({
+  sampleRevision: sample.value?.sampleRevision || '',
   fields: config.fields.map((f) => ({ id: f.id, name: f.name.trim(), attr: f.attr })),
   pagination: {
     enabled: config.pagination.enabled,
@@ -538,9 +572,36 @@ const buildCollectOptions = () => ({
   export: {}
 })
 
+const completedRows = async (data) => {
+  if (Array.isArray(data.rows)) return data.rows
+  if (!data.resultId) return []
+  // A short collection can finish before the first poll. Only show a preview
+  // belonging to this batch, even if another task has since started collecting.
+  const live = await pyCall('webauto_run_status').catch(() => null)
+  if (live?.ok && live.data?.resultId === data.resultId && live.data.done && Array.isArray(live.data.rows)) return live.data.rows
+  const preview = await pyCall('webauto_result_preview', { resultId: data.resultId, limit: 50 }).catch(() => null)
+  if (preview?.ok) return preview.data?.rows || []
+  return run.resultId === data.resultId ? run.rows : []
+}
+
 const startRun = async () => {
-  if (!ensurePyReady()) return
-  if (run.starting || run.running || run.stopping) return
+  if (!ensurePyReady() || run.starting || run.running || run.stopping || pick.closing) return
+  if (!pick.active) {
+    activeStep.value = STEP.PICK
+    return ElMessage.info('请重新打开网页并点选需要的内容')
+  }
+  if (run.done && run.page > 1) {
+    sample.value = null
+    sampleError.value = '请先在采集窗口返回目标起始页，再重新验证样本。'
+    activeStep.value = STEP.FIELDS
+    return
+  }
+  if (fieldError.value || !sampleAccepted.value) {
+    activeStep.value = STEP.FIELDS
+    return ElMessage.warning(fieldError.value || '配置已变更，请重新检查样本')
+  }
+  lastConfiguration = JSON.stringify(buildCollectOptions())
+  run.resultId = ''
   run.starting = true
   run.stopping = false
   run.done = false
@@ -552,34 +613,59 @@ const startRun = async () => {
   run.rows = []
   run.outputPath = ''
   run.requestedAt = Date.now()
+  const requestedAt = run.requestedAt
+  run.taskId = ''
+  const api = window.pywebview.api
+  run.queued = typeof api.task_submit === 'function' && typeof api.task_get === 'function'
   run.running = true
   pollRun()
   try {
-    const { ok, message, data } = await pyCall('webauto_collect', buildCollectOptions())
-    if (!ok) {
-      run.error = message || '采集失败，请检查网页会话和采集配置后重试'
-      return
+    const { ok, message, data } = await callObservedTaskApi('webauto_collect', JSON.parse(lastConfiguration), (id) => {
+      if (requestedAt !== run.requestedAt) return
+      run.taskId = id
+      // The user can press Stop before task_submit returns its id.
+      if (run.stopping) requestStop(requestedAt)
+    })
+    clearTimer('run')
+    if (data?.resultId || data?.done) {
+      const rows = await completedRows(data)
+      if (requestedAt !== run.requestedAt) return
+      Object.assign(run, {
+        resultId: data.resultId || '',
+        total: data.total || 0,
+        rows,
+        columns: data.columns || [],
+        done: true,
+        success: !data.partial && ok,
+        outputPath: data.outputPath || '',
+        page: data.page || run.page,
+        error: data.error || ''
+      })
     }
-    if (data) Object.assign(run, { resultId: data.resultId || '', total: data.total || 0, rows: data.rows || [], columns: data.columns || [], done: true, success: !data.partial && ok, outputPath: data.outputPath || '' })
+    if (!ok || data?.partial) run.error = data?.error || message || '采集未完整结束，请检查已保存的记录'
     run.running = false
     run.stopping = false
-    clearTimer('run')
   } catch (e) {
     run.error = e?.message || '采集失败，请检查网页会话和采集配置后重试'
   } finally {
     run.starting = false
     run.running = false
+    run.stopping = false
+    run.queued = false
+    run.taskId = ''
     clearTimer('run')
   }
 }
 
 const pollRun = () => {
   clearTimer('run')
+  const requestedAt = run.requestedAt
   timers.run = setInterval(async () => {
     try {
+      if (waitingInQueue.value) return
       const { ok, data } = await pyCall('webauto_run_status')
-      if (!ok || !data) return
-      if (Number(data.createdAt || 0) * 1000 < run.requestedAt - 1000) return
+      if (!ok || !data || !timers.run || requestedAt !== run.requestedAt) return
+      if (Number(data.createdAt || 0) * 1000 < requestedAt) return
       run.running = !!data.running
       const isStopping = !!data.stopping
       run.page = data.page || 0
@@ -611,21 +697,29 @@ const pollRun = () => {
   }, 1000)
 }
 
-const stopRun = async () => {
-  if (!hasPyApi() || run.stopping || !run.running) return
+const requestStop = async (requestedAt) => {
+  const taskId = run.taskId
   try {
-    const { ok, message } = await pyCall('webauto_stop')
+    const { ok, message, data } = taskId ? await pyCall('task_cancel', { id: taskId }) : await pyCall('webauto_stop')
+    if (run.requestedAt !== requestedAt || !run.running) return
     if (!ok) {
+      run.stopping = false
       ElMessage.error(message || '停止失败')
       return
     }
-    // 后端会先完成当前结果的导出并写入 done/outputPath；保持轮询直到收到最终状态。
-    run.stopping = true
-    if (!timers.run) pollRun()
-    ElMessage.info('正在停止采集，完成当前结果导出后结束')
+    ElMessage.info(data?.task?.status === 'canceled' ? '已取消排队中的采集' : '正在停止采集，已完成的记录会保留在本机')
   } catch (e) {
+    if (run.requestedAt !== requestedAt || !run.running) return
+    run.stopping = false
     ElMessage.error(e?.message || '停止失败')
   }
+}
+
+const stopRun = () => {
+  if (!hasPyApi() || run.stopping || !run.running) return
+  run.stopping = true
+  // Never use the global session stop for an operation awaiting its queue id.
+  if (!run.queued || run.taskId) requestStop(run.requestedAt)
 }
 
 const openOutput = () => {
@@ -634,21 +728,9 @@ const openOutput = () => {
   callApiRaw('system_pyOpenFile', run.outputPath)
 }
 
-// 结束整个任务：关闭采集浏览器会话
 const closeSession = async () => {
-  clearTimer('pick')
-  clearTimer('run')
-  if (!hasPyApi()) {
-    pick.active = false
-    return
-  }
-  try {
-    await pyCall('webauto_pick_cancel')
-    pick.active = false
-    ElMessage.success('已关闭采集浏览器')
-  } catch (e) {
-    ElMessage.error(e?.message || '关闭失败')
-  }
+  if (run.starting || run.running || run.stopping) return
+  if (await cancelPick()) ElMessage.success('已关闭采集浏览器')
 }
 
 /* ============================================================
@@ -659,7 +741,7 @@ const STEPS_META = [
   { title: '点选内容', desc: '在网页上点要采集的部分' },
   { title: '样本验证', desc: '核对字段与前 10 条数据' },
   { title: '正式采集', desc: '执行并检查结果' },
-  { title: '导出结果', desc: '存成 Excel / Word' }
+  { title: '核对与导出', desc: '选列、筛选、去重与导出' }
 ]
 
 // 步骤切换时停止无关轮询
@@ -670,7 +752,15 @@ const goStep = (step) => {
   activeStep.value = step
 }
 
-// 进入组件即检测一次环境
+watch(
+  pendingWebResult,
+  (resultId) => {
+    if (!resultId) return
+    pendingWebResult.value = ''
+    reviewResult(resultId)
+  },
+  { immediate: true }
+)
 checkEnv()
 </script>
 
@@ -680,7 +770,8 @@ checkEnv()
     <header class="wa-head">
       <div class="wa-title">
         <el-icon :size="20"><Monitor /></el-icon>
-        <span>网页自动化采集</span>
+        <span>网页数据采集</span>
+        <el-button v-if="activeStep !== STEP.EXPORT" style="margin-left: auto" :disabled="!canReview" size="small" @click="reviewResult()">查看本机采集记录</el-button>
       </div>
       <el-steps :active="activeStep" align-center finish-status="success" class="wa-steps">
         <el-step v-for="s in STEPS_META" :key="s.title" :title="s.title" :description="s.desc" />
@@ -753,8 +844,8 @@ checkEnv()
           <h4>第一步：告诉我要采集哪个网页</h4>
           <p class="muted">输入网址，点下面的按钮会自动打开一个浏览器，你只要用鼠标点选页面上想要的内容即可。</p>
           <div class="field-row mt">
-            <el-input v-model="pick.url" placeholder="例如：https://example.com/list" clearable :disabled="pick.active" />
-            <el-button type="primary" :icon="Pointer" :loading="pick.starting" :disabled="pick.active" @click="startPick"> 打开浏览器开始点选 </el-button>
+            <el-input v-model="pick.url" placeholder="例如：https://example.com/list" clearable :disabled="pick.active || pick.closing" />
+            <el-button type="primary" :icon="Pointer" :loading="pick.starting" :disabled="pick.active || pick.closing" @click="startPick"> 打开浏览器开始点选 </el-button>
           </div>
         </div>
 
@@ -766,8 +857,8 @@ checkEnv()
             <pre class="wa-error-detail">{{ pick.startError }}</pre>
           </details>
           <div class="wa-actions">
-            <el-button type="primary" :loading="env.loading" @click="recoverPickEnvironment">重新检测浏览器内核</el-button>
-            <el-button :loading="pick.starting" @click="retryPick">重试打开浏览器</el-button>
+            <el-button type="primary" :disabled="pick.closing" :loading="env.loading" @click="recoverPickEnvironment">重新检测浏览器内核</el-button>
+            <el-button :loading="pick.starting || pick.closing" @click="retryPick">重试打开浏览器</el-button>
           </div>
         </div>
 
@@ -786,11 +877,11 @@ checkEnv()
         <div v-if="pick.active" class="wa-card mt">
           <div class="wa-card-head between">
             <h4 class="row-center">
-              <el-icon class="spin" :size="16"><Loading /></el-icon>&nbsp;正在点选中…
+              <el-icon class="spin" :size="16"><Loading /></el-icon>&nbsp;{{ pick.closing ? '正在关闭点选窗口…' : '正在点选中…' }}
             </h4>
             <div>
-              <el-button :icon="CircleClose" plain @click="cancelPick">取消</el-button>
-              <el-button type="success" :icon="CircleCheck" :loading="pick.finishing" @click="finishPick">完成选取</el-button>
+              <el-button :icon="CircleClose" plain :loading="pick.closing" @click="cancelPick">取消</el-button>
+              <el-button type="success" :icon="CircleCheck" :disabled="pick.closing" :loading="pick.finishing" @click="finishPick">完成选取</el-button>
             </div>
           </div>
 
@@ -954,44 +1045,22 @@ checkEnv()
         </div>
 
         <div class="wa-actions end">
-          <el-button @click="goStep(STEP.PICK)">上一步</el-button>
-          <el-button :loading="sampling" @click="validateSample">读取样本并检查</el-button>
-          <el-button type="primary" :icon="Setting" @click="goExport">下一步：正式采集</el-button>
+          <el-button :disabled="sampling" @click="goStep(STEP.PICK)">上一步</el-button>
+          <el-button :loading="sampling" :disabled="Boolean(fieldError)" @click="validateSample">读取样本并检查</el-button>
+          <el-button type="primary" :disabled="!sampleAccepted || Boolean(fieldError)" :icon="Setting" @click="goExport">下一步：正式采集</el-button>
         </div>
-        <el-alert v-if="sampleError" type="error" :closable="false" show-icon class="mt" title="样本验证未通过" :description="sampleError" />
-        <el-table v-if="sample" :data="sample.rows" max-height="300"><el-table-column v-for="column in sample.columns" :key="column" :prop="column" :label="column" min-width="160" /></el-table>
+        <el-alert v-if="fieldError" type="warning" :closable="false" show-icon class="mt" :title="fieldError" />
+        <el-alert v-else-if="sampleError" type="error" :closable="false" show-icon class="mt" title="样本验证未通过" :description="sampleError" />
+        <el-alert v-else-if="sampleEmpty.length" type="warning" :closable="false" class="mt" :title="'样本中没有内容的列有 ' + sampleEmpty.join('、')" />
+        <el-table v-if="sample" :data="sample.rows" max-height="300">
+          <el-table-column v-for="column in sample.columns" :key="column" :label="column" min-width="160" show-overflow-tooltip>
+            <template #default="{ row }">{{ row[column] }}</template>
+          </el-table-column>
+        </el-table>
       </section>
 
-      <!-- ============ 步骤 3：导出设置 ============ -->
-      <section v-show="activeStep === STEP.EXPORT" class="wa-step">
-        <div class="wa-card">
-          <h4>第四步：导出已核对的采集结果</h4>
-          <el-form label-width="120px" class="mt">
-            <el-form-item label="保存格式">
-              <el-radio-group v-model="exportCfg.format">
-                <el-radio-button label="excel">Excel 表格</el-radio-button>
-                <el-radio-button label="word">Word 文档</el-radio-button>
-              </el-radio-group>
-            </el-form-item>
-            <el-form-item label="保存到">
-              <div class="field-row">
-                <el-input v-model="exportCfg.outputDir" placeholder="选择一个文件夹" readonly />
-                <el-button :icon="FolderOpened" @click="selectOutputDir">选择目录</el-button>
-              </div>
-            </el-form-item>
-            <el-form-item label="文件名">
-              <el-input v-model="exportCfg.fileName" placeholder="如：采集结果" clearable>
-                <template #append>{{ exportCfg.format === 'excel' ? '.xlsx' : '.docx' }}</template>
-              </el-input>
-            </el-form-item>
-          </el-form>
-        </div>
-
-        <div class="wa-actions end">
-          <el-button @click="goStep(STEP.RUN)">返回检查结果</el-button>
-          <el-button type="primary" :icon="VideoPlay" @click="goRun">导出结果</el-button>
-          <el-button v-if="run.outputPath" @click="callApiRaw('system_pyOpenFile', run.outputPath)">打开导出文件</el-button>
-        </div>
+      <section v-if="activeStep === STEP.EXPORT" class="wa-step">
+        <WebResultPanel :key="selectedResult" :initial-id="selectedResult" @back="backToCollection" />
       </section>
 
       <!-- ============ 步骤 4：运行与结果 ============ -->
@@ -1000,8 +1069,8 @@ checkEnv()
           <div class="wa-card-head between">
             <h4>第四步：开始采集</h4>
             <div>
-              <el-button v-if="!run.running && !run.stopping" type="primary" :icon="VideoPlay" :loading="run.starting" @click="startRun">
-                {{ run.done ? '重新采集' : '开始采集' }}
+              <el-button v-if="!run.running && !run.stopping" type="primary" :icon="VideoPlay" :loading="run.starting" :disabled="pick.closing" @click="startRun">
+                {{ !pick.active ? '重新打开网页' : run.done && run.page > 1 ? '重新核对起始页' : run.done ? '重新采集' : '开始采集' }}
               </el-button>
               <el-button v-else type="danger" :icon="CircleClose" :loading="run.stopping" :disabled="run.stopping" @click="stopRun">
                 {{ run.stopping ? '正在停止' : '停止' }}
@@ -1012,7 +1081,7 @@ checkEnv()
           <!-- 进度 -->
           <div v-if="run.running || run.stopping || run.done || run.total" class="run-stat">
             <el-tag v-if="run.running || run.stopping" :type="run.stopping ? 'warning' : 'primary'" effect="light">
-              <el-icon class="spin"><Loading /></el-icon>&nbsp;{{ run.stopping ? '正在停止并导出当前结果' : '采集中' }}
+              <el-icon class="spin"><Loading /></el-icon>&nbsp;{{ run.stopping ? '正在停止采集' : waitingInQueue ? '等待任务队列' : '采集中' }}
             </el-tag>
             <el-tag v-else-if="run.done && run.success" type="success" effect="light">已完成</el-tag>
             <el-tag v-else-if="run.done" type="danger" effect="light">已结束</el-tag>
@@ -1034,9 +1103,13 @@ checkEnv()
 
         <!-- 结果预览 -->
         <div class="wa-card mt">
-          <h4>结果预览</h4>
+          <h4>
+            结果预览 <small v-if="run.total > run.rows.length">仅显示前 {{ run.rows.length }} 行，核对时可查看全部数据</small>
+          </h4>
           <el-table v-if="run.columns.length" :data="run.rows" border size="small" height="360" class="mt" empty-text="暂无数据">
-            <el-table-column v-for="col in run.columns" :key="col" :prop="col" :label="col" min-width="140" show-overflow-tooltip />
+            <el-table-column v-for="col in run.columns" :key="col" :label="col" min-width="140" show-overflow-tooltip>
+              <template #default="{ row }">{{ row[col] }}</template>
+            </el-table-column>
           </el-table>
           <div v-else class="wa-empty">
             <el-icon :size="26"><Files /></el-icon>
@@ -1045,9 +1118,9 @@ checkEnv()
         </div>
 
         <div class="wa-actions between">
-          <el-button @click="goStep(STEP.FIELDS)">返回样本验证</el-button>
-          <el-button v-if="run.total && !run.running" type="primary" @click="goStep(STEP.EXPORT)">检查完成，导出结果</el-button>
-          <el-button v-if="pick.active" type="warning" plain :icon="CircleClose" @click="closeSession"> 完成并关闭浏览器 </el-button>
+          <el-button :disabled="run.starting || run.running || pick.closing" @click="goStep(pick.active ? STEP.FIELDS : STEP.PICK)">{{ pick.active ? '返回样本验证' : '返回点选' }}</el-button>
+          <el-button v-if="run.resultId && run.total && !run.running" type="primary" :disabled="!canReview" @click="reviewResult(run.resultId)">核对全部数据并导出</el-button>
+          <el-button v-if="pick.active" type="warning" plain :loading="pick.closing" :disabled="run.starting || run.running" :icon="CircleClose" @click="closeSession">关闭采集窗口</el-button>
         </div>
       </section>
     </div>

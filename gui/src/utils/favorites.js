@@ -1,4 +1,5 @@
 import { ref } from 'vue'
+import { currentActionKey } from './toolTargets'
 
 // 收藏项既支持工具 id，也支持 `tool:feature` 形式的具体动作。
 const KEY = 'ppx-favorite-tools'
@@ -6,7 +7,7 @@ const KEY = 'ppx-favorite-tools'
 export function getFavorites() {
   try {
     const ids = JSON.parse(localStorage.getItem(KEY) || '[]')
-    return Array.isArray(ids) ? ids.filter((id) => typeof id === 'string' && !id.startsWith('mindmap')) : []
+    return Array.isArray(ids) ? [...new Set(ids.filter((id) => typeof id === 'string' && !/^(mindmap|system)(:|$)/.test(id)).map(currentActionKey))] : []
   } catch {
     return []
   }

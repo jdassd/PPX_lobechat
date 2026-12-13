@@ -1,46 +1,60 @@
-// gui/src/utils/textTransforms.js —— 文本工具的纯前端实现
-// 哈希演示用 Web Crypto (crypto.subtle.digest); MD5 建议交给后端。
+import { ref, shallowRef, watch } from 'vue'
 
-export function encodeDecode(algo, dir, input) {
-  const enc = dir === 'enc'
-  try {
-    if (algo === 'b64') return enc ? btoa(unescape(encodeURIComponent(input))) : decodeURIComponent(escape(atob(input)))
-    if (algo === 'url') return enc ? encodeURIComponent(input) : decodeURIComponent(input)
-    if (algo === 'html') {
-      return enc ? input.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]) : input.replace(/&(amp|lt|gt|quot|#39);/g, (m, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" })[e])
+import { callApi } from './pyapi'
+
+// Interactive text previews must keep the full value, including large strings,
+// outside the persisted task log. Workflows still use the same operation IDs.
+export function useTextOperation(method, options) {
+  const loading = ref(false)
+  const result = shallowRef(null)
+  const error = shallowRef(null)
+  let version = 0
+
+  watch(
+    options,
+    () => {
+      version++
+      result.value = null
+      error.value = null
+    },
+    { deep: true, flush: 'sync' }
+  )
+
+  async function execute() {
+    if (loading.value) return
+    const request = version
+    loading.value = true
+    error.value = null
+    result.value = null
+    try {
+      const response = await callApi(method, { ...options(), dryRun: true })
+      if (request !== version) return
+      if (response.ok) result.value = response.data
+      else error.value = { message: response.message || '处理失败', offset: response.data?.offset }
+    } catch (reason) {
+      if (request === version) error.value = { message: reason.message || '处理失败' }
+    } finally {
+      loading.value = false
     }
-  } catch (e) {
-    return '⚠ 处理失败：' + e.message
   }
-  return input
+
+  return { execute, loading, result, error }
 }
 
-export function jsonTool(action, input, indent = 2) {
-  try {
-    const obj = JSON.parse(input)
-    if (action === 'min') return JSON.stringify(obj)
-    if (action === 'valid') return '✓ JSON 合法 · ' + (Array.isArray(obj) ? obj.length + ' 项' : Object.keys(obj).length + ' 个键')
-    return JSON.stringify(obj, null, indent)
-  } catch (e) {
-    return '⚠ JSON 解析失败：' + e.message
+export function textSummary(text) {
+  if (!text) return '0 字符'
+  let characters = 0
+  // Match Python splitlines: a final line ending closes the current line.
+  let lines = 0
+  let ended = false
+  let prior = ''
+  for (const char of text) {
+    const code = char.codePointAt(0)
+    ended = (code >= 10 && code <= 13) || (code >= 28 && code <= 30) || [133, 8232, 8233].includes(code)
+    if (ended && !(char === '\n' && prior === '\r')) lines++
+    characters++
+    prior = char
   }
-}
-
-export function regexMatch(pattern, flags, input) {
-  try {
-    const re = new RegExp(pattern || '.', flags || 'g')
-    const m = input.match(re) || []
-    return m.length ? m.map((x, i) => `[${i + 1}] ${x}`).join('\n') : '（无匹配）'
-  } catch (e) {
-    return '⚠ 正则错误：' + e.message
-  }
-}
-
-// 真实哈希用 Web Crypto; MD5 浏览器原生不支持, 建议交给后端 api/text.py。
-export async function hashText(algo, input, upper = false) {
-  const map = { md5: null, sha1: 'SHA-1', sha256: 'SHA-256', sha384: 'SHA-384', sha512: 'SHA-512' }
-  if (!map[algo]) return '（MD5 建议由后端计算）'
-  const buf = await crypto.subtle.digest(map[algo], new TextEncoder().encode(input))
-  const hex = [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('')
-  return upper ? hex.toUpperCase() : hex
+  if (!ended) lines++
+  return characters.toLocaleString() + ' 字符 · ' + lines.toLocaleString() + ' 行'
 }

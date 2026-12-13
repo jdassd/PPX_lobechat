@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import copy
 import json
-import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from api.core.context import TaskCancelled, checkpoint, current_context, record_inputs, report_progress
+from api.core.operation_validation import validate_contract
 from api.core.outputs import output_asset
 from api.utils.error_handler import api_error, api_success
 
@@ -65,7 +65,7 @@ _OUTPUT_FIELDS = {
     'pdf_cut': ['output'], 'pdf_multi_cut': ['files'], 'pdf_extract_text': ['output'],
     'pdf_to_word': ['output'], 'pdf_extract_images': ['files'],
     'pdf_caj_to_pdf': ['files'],
-    'pdf_page_workbench': ['output'], 'pdf_secure': ['output'],
+    'pdf_page_workbench': ['output', 'files'], 'pdf_secure': ['output'],
     'word_split': ['files'], 'word_cut': ['output'], 'word_merge': ['output'], 'word_batch_replace': ['files'],
     'ocr_image': ['output'], 'ocr_pdf': ['outputs'], 'ocr_table': ['outputs'],
     'seal_generate': ['output'],
@@ -84,13 +84,17 @@ _OUTPUT_FIELDS = {
 }
 
 
+def _has_file_output(method):
+    return bool(_OUTPUT_FIELDS.get(method)) or method == 'file_batch_copy'
+
+
 def operation_result_fields(method):
     """Declared selectable results, separate from legacy file-path extraction."""
     descriptor = OPERATIONS.get(method)
     if descriptor is None:
         return []
     fields = copy.deepcopy(descriptor.resultFields)
-    if _OUTPUT_FIELDS.get(method) or method == 'file_batch_copy':
+    if _has_file_output(method):
         fields.extend([
             {'path': 'outputPaths', 'label': '结果文件列表', 'type': 'files', 'description': '可能为空；包含本步骤返回的文件路径'},
             {'path': 'outputPaths.0', 'label': '第一份结果文件', 'type': 'file', 'optional': True, 'description': '只使用结果列表中的第一份文件'},
@@ -132,68 +136,8 @@ def enrich_result(method, result):
 
 def validate_operation_args(method, args, *, allow_bindings=True, detailed=False, deferred_fields=()):
     """Pure operation-contract validation for editors and workflow preflight."""
-    def problem(field, message):
-        return {'field': field, 'message': message} if detailed else message
-
-    descriptor = OPERATIONS.get(method)
-    if descriptor is None:
-        return [problem('', '未知操作')]
-    if not isinstance(args, dict):
-        return [problem('', '参数必须为对象')]
-    errors = []
-    def add(field, message):
-        errors.append(problem(field['name'], message))
-
-    for field_info in descriptor.fields:
-        if field_info['name'] in deferred_fields:
-            continue
-        value = args.get(field_info['name'])
-        if value is None or value == '' or value == []:
-            if field_info.get('required'):
-                add(field_info, f'{field_info["label"]}不能为空')
-            continue
-        if allow_bindings and isinstance(value, str) and '{{' in value:
-            continue
-        kind = field_info['type']
-        if kind == 'number' and (isinstance(value, bool) or not isinstance(value, (int, float))):
-            add(field_info, f'{field_info["label"]}必须是数字')
-        elif kind == 'number' and not math.isfinite(value):
-            add(field_info, f'{field_info["label"]}必须是有限数字')
-        if kind == 'boolean' and not isinstance(value, bool):
-            add(field_info, f'{field_info["label"]}必须为开关值')
-        if kind == 'textarea' and not field_info.get('acceptStructured') and not isinstance(value, str):
-            add(field_info, f'{field_info["label"]}必须是文本')
-        if kind in {'files', 'list', 'paths', 'directories', 'tables'} and not isinstance(value, list):
-            add(field_info, f'{field_info["label"]}必须为列表')
-        if kind == 'json' and not isinstance(value, (dict, list)):
-            add(field_info, f'{field_info["label"]}必须是对象或列表')
-        elif kind == 'json' and field_info.get('jsonType') == 'array' and not isinstance(value, list):
-            add(field_info, f'{field_info["label"]}必须是 JSON 列表')
-        if kind in {'object', 'mapping', 'mapping-number'} and not isinstance(value, dict):
-            add(field_info, f'{field_info["label"]}必须是映射对象')
-        if kind == 'select' and field_info.get('options'):
-            choices = [item.get('value') if isinstance(item, dict) else item for item in field_info['options']]
-            if value not in choices:
-                add(field_info, f'{field_info["label"]}不在支持的选项中')
-        if kind == 'number' and isinstance(value, (int, float)) and not isinstance(value, bool):
-            if field_info.get('min') is not None and value < field_info['min']:
-                add(field_info, f'{field_info["label"]}不能小于 {field_info["min"]}')
-            if field_info.get('max') is not None and value > field_info['max']:
-                add(field_info, f'{field_info["label"]}不能大于 {field_info["max"]}')
-    if method == 'file_compress':
-        base_dir = args.get('baseDir')
-        unknown_root = 'baseDir' in deferred_fields or (allow_bindings and isinstance(base_dir, str) and '{{' in base_dir)
-        if base_dir and not unknown_root and 'outputDir' not in deferred_fields and not args.get('outputDir'):
-            errors.append(problem('outputDir', '保留相对路径时请明确选择输出目录'))
-        name = args.get('archiveName')
-        if isinstance(name, str) and 'archiveName' not in deferred_fields and not (allow_bindings and '{{' in name):
-            if name in {'.', '..'} or any(character in name for character in '/\\:'):
-                errors.append(problem('archiveName', '压缩包名称只能是文件名，不能包含目录'))
-    if method == 'file_search' and not {'minSize', 'maxSize'} & set(deferred_fields):
-        lower, upper = args.get('minSize', 0), args.get('maxSize', 0)
-        if isinstance(lower, (int, float)) and isinstance(upper, (int, float)) and upper > 0 and lower > upper:
-            errors.append(problem('maxSize', '最小大小不能大于最大大小'))
-    return errors
+    return validate_contract(OPERATIONS.get(method), args, allow_bindings=allow_bindings,
+                             detailed=detailed, deferred_fields=deferred_fields)
 
 
 def execute_operation(method, handler, args):
@@ -222,6 +166,11 @@ def execute_operation(method, handler, args):
         results.append({'input': input_path, 'status': 'success' if success else 'failed',
                         'message': result.get('msg') or result.get('message') or '',
                         'outputs': result.get('outputAssets', [])})
+        # Retain per-file metrics even if a later item is canceled and the
+        # aggregate result never reaches the workflow.
+        details = result.get('items')
+        if success and isinstance(details, list) and len(details) == 1 and isinstance(details[0], dict):
+            results[-1]['detail'] = details[0]
         context = current_context()
         if context:
             context.emit(itemResult=results[-1])
@@ -237,6 +186,21 @@ def execute_operation(method, handler, args):
     succeeded = len(batch) - len(failures)
     combined.update(code=0 if succeeded else -1, msg=f'{succeeded} 个成功，{len(failures)} 个失败',
                     itemResults=results, failures=failures, partial=bool(succeeded and failures), outputAssets=assets)
+    # A batch may write alongside several sources. Only advertise a shared
+    # directory when the actual output files agree.
+    directories = {str(Path(asset['path']).parent) for asset in assets
+                   if asset.get('path') and asset.get('kind') != 'directory'}
+    if len(directories) == 1:
+        combined['outputDir'] = directories.pop()
+    elif directories:
+        combined.pop('outputDir', None)
+    if method == 'image_batch_compress':
+        misses = sum(item.get('targetMet') is False for item in combined.get('items', []) if isinstance(item, dict))
+        if misses:
+            combined['msg'] += f'，{misses} 个未达到目标体积'
+    if method == 'word_batch_replace':
+        combined['totalReplaced'] = sum(item.get('replaced', 0) for item in combined.get('items', []))
+        combined['msg'] += f'，共替换 {combined["totalReplaced"]} 处'
     if not failures:
         combined.pop('errorCode', None)
     elif succeeded:
@@ -254,15 +218,25 @@ class OperationService:
             preview = f'{item.id}_preview'
             if item.tool == 'image' and item.id in {'image_batch_compress', 'image_add_watermark', 'image_rotate_flip', 'image_crop', 'image_format_convert'}:
                 preview = 'image_operation_preview'
-            elif item.tool == 'word':
+            elif item.id == 'word_merge':
                 preview = 'word_preview'
             elif item.id == 'pdf_page_workbench':
                 preview = 'pdf_page_preview'
-            dependencies = ['flyingmouse'] if item.tool == 'conversion' else ['ffmpeg', 'ffprobe'] if item.tool == 'video' else ['rapidocr'] if item.id.startswith('ocr_') else []
+            elif item.id in {'pdf_split', 'pdf_cut', 'pdf_multi_cut', 'pdf_merge', 'pdf_secure'}:
+                preview = 'pdf_plan_preview'
+            dependencies = []
+            if item.id in {'format_center_images_to_pdf', 'format_center_merge_pdfs'}:
+                dependencies = ['flyingmouse']
+            elif item.tool == 'video':
+                dependencies = ['ffmpeg']
+            elif item.id.startswith('ocr_'):
+                dependencies = ['ocr']
+            elif item.id == 'webauto_collect':
+                dependencies = ['playwright']
             operations.append({**asdict(item), 'resultFields': operation_result_fields(item.id), 'workflow': item.id in WORKFLOW_METHODS, 'cancellable': True,
                                'preview': preview if hasattr(self._host, preview) else None, 'dependencies': dependencies,
                                'inputTypes': [field['type'] for field in item.fields if field['type'] in {'file', 'files', 'directory'}],
-                               'outputTypes': ['asset'] if _OUTPUT_FIELDS.get(item.id) else ['data'],
+                               'outputTypes': ['asset'] if _has_file_output(item.id) else ['data'],
                                'kind': 'query' if item.id in QUERY_METHODS else 'operation'})
         return api_success(schemaVersion=1, operations=operations)
 

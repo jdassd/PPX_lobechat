@@ -1,7 +1,10 @@
 """One bounded, cancellable filename-search contract on every platform."""
 from __future__ import annotations
 
+import fnmatch
+import math
 import os
+import re
 import stat
 import time
 from pathlib import Path
@@ -10,10 +13,115 @@ from api.core.context import checkpoint
 from api.utils import format_bytes
 
 _INTERNAL_DIRECTORIES = {'.ppx_recycle', '.ppx_history'}
+_WORKSPACE = re.compile(r'\.ppx-(?:job|extract|convert)-[a-z0-9_]{8}', re.I)
+_TEMPORARY = re.compile(r'\..+\.[0-9a-f]{32}\.tmp(?:\..*)?', re.I)
 
 
 class _SearchStopped(Exception):
     pass
+
+
+def is_link(metadata):
+    """Include Windows junctions, which need not be reported as symlinks."""
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+    )
+
+
+def internal_directory(name):
+    """Keep concurrent PPX jobs' private workspaces out of user batches."""
+    return name.casefold() in _INTERNAL_DIRECTORIES or bool(_WORKSPACE.fullmatch(name))
+
+
+def temporary_file(name):
+    return bool(_TEMPORARY.fullmatch(name))
+
+
+def check_user_directory(path):
+    """Check both spellings so a chosen alias cannot expose PPX recovery data."""
+    for directory in (path.absolute(), path.resolve()):
+        if any(internal_directory(part) for part in directory.parts):
+            raise ValueError(f'请在回收、历史和任务临时目录之外选择文件夹：{path}')
+
+
+def normalize_extensions(values):
+    if isinstance(values, str):
+        values = re.split(r'[,，;；\s]+', values)
+    if not isinstance(values, (list, tuple, set)):
+        raise ValueError('扩展名应为列表或用逗号分隔的文字')
+    extensions = [str(ext).strip().removeprefix('*.').lstrip('.').casefold() for ext in values if ext]
+    return [ext for ext in extensions if ext]
+
+
+def parse_file_filters(options):
+    keyword = options.get('keyword')
+    if options.get('requireKeyword') is True and (not isinstance(keyword, str) or not keyword.strip()):
+        raise ValueError('此任务原来按关键词筛选，请填写关键词，避免处理整个目录')
+    filters = {
+        'keyword': str(options.get('keyword') or ''),
+        'match_mode': options.get('matchMode') or 'contains',
+        'match_path': bool(options.get('matchPath')),
+        'case_sensitive': bool(options.get('caseSensitive')),
+        'extensions': normalize_extensions(options.get('extensions') or []),
+        'min_size': int(options.get('minSize') or 0),
+        'max_size': int(options.get('maxSize') or 0),
+        'start_time': float(options.get('modifiedStart') or 0),
+        'end_time': float(options.get('modifiedEnd') or 0),
+        'recursive': bool(options.get('recursive', True)),
+        'retry_inputs': options.get('_retryInputs'),
+    }
+    if filters['match_mode'] not in {'contains', 'exact', 'wildcard'}:
+        raise ValueError('请选择包含、完全匹配或通配符')
+    for name in ('min_size', 'max_size', 'start_time', 'end_time'):
+        if not math.isfinite(filters[name]) or filters[name] < 0:
+            raise ValueError('大小和修改时间必须是非负有限数值')
+    if filters['max_size'] and filters['min_size'] > filters['max_size']:
+        raise ValueError('最小大小不能大于最大大小')
+    if filters['end_time'] and filters['start_time'] > filters['end_time']:
+        raise ValueError('修改时间的开始值不能晚于结束值')
+    return filters
+
+
+def file_matcher(filters):
+    """Build the same literal, exact or wildcard predicate before any result limit."""
+    match_path = filters.get('match_path')
+    case_sensitive = filters.get('case_sensitive')
+    mode = filters.get('match_mode', 'contains')
+    keyword = filters.get('keyword', '')
+    if match_path:
+        keyword = keyword.replace('\\', '/')
+    if not case_sensitive:
+        keyword = keyword.casefold()
+    # Only * and ? have special meaning. [1] is a common literal in downloads.
+    wildcard = re.compile(fnmatch.translate(keyword.replace('[', '[[]'))) if mode == 'wildcard' and keyword else None
+    extensions = {value.casefold() for value in filters.get('extensions', [])}
+
+    def matches(path, metadata):
+        if extensions and path.suffix.lstrip('.').casefold() not in extensions:
+            return False
+        if keyword:
+            subject = path.as_posix() if match_path else path.name
+            if not case_sensitive:
+                subject = subject.casefold()
+            if wildcard:
+                if not wildcard.fullmatch(subject):
+                    return False
+            elif mode == 'exact':
+                if subject != keyword:
+                    return False
+            elif keyword not in subject:
+                return False
+        if filters.get('min_size') and metadata.st_size < filters['min_size']:
+            return False
+        if filters.get('max_size') and metadata.st_size > filters['max_size']:
+            return False
+        if filters.get('start_time') and metadata.st_mtime < filters['start_time']:
+            return False
+        if filters.get('end_time') and metadata.st_mtime > filters['end_time']:
+            return False
+        return True
+
+    return matches
 
 
 def search_files(directory, filters, limit, *, max_entries=500000, max_depth=128, max_seconds=30):
@@ -23,12 +131,12 @@ def search_files(directory, filters, limit, *, max_entries=500000, max_depth=128
     eligible file proves truncation; filtered-out files never consume the limit.
     Scan problems retain usable matches but explicitly make the result partial.
     """
+    check_user_directory(Path(directory))
     root = Path(directory).resolve()
     result = {'items': [], 'truncated': False, 'complete': True, 'scannedEntries': 0,
-              'skippedLinks': 0, 'errorCount': 0, 'errors': [], 'limit': limit}
+              'skippedLinks': 0, 'skippedInternal': 0, 'errorCount': 0, 'errors': [], 'limit': limit}
     started = time.monotonic()
-    keyword = filters.get('keyword', '').casefold()
-    extensions = {value.casefold() for value in filters.get('extensions', [])}
+    matches = file_matcher(filters)
 
     def issue(path, code, message):
         result['errorCount'] += 1
@@ -55,7 +163,8 @@ def search_files(directory, filters, limit, *, max_entries=500000, max_depth=128
                 for entry in entries:
                     budget(folder)
                     result['scannedEntries'] += 1
-                    if entry.name in _INTERNAL_DIRECTORIES:
+                    if internal_directory(entry.name) or temporary_file(entry.name):
+                        result['skippedInternal'] += 1
                         continue
                     path = Path(entry.path)
                     excluded = filters.get('exclude_directory')
@@ -63,28 +172,14 @@ def search_files(directory, filters, limit, *, max_entries=500000, max_depth=128
                         continue
                     try:
                         metadata = entry.stat(follow_symlinks=False)
-                        # Windows junctions are reparse points, but are not
-                        # necessarily reported as symbolic links on Python 3.10.
-                        if stat.S_ISLNK(metadata.st_mode) or getattr(metadata, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400):
+                        if is_link(metadata):
                             result['skippedLinks'] += 1
                             continue
                         if stat.S_ISDIR(metadata.st_mode):
                             if filters.get('recursive', True):
                                 visit(path, depth + 1)
                             continue
-                        if not stat.S_ISREG(metadata.st_mode):
-                            continue
-                        if keyword and keyword not in entry.name.casefold():
-                            continue
-                        if extensions and path.suffix.lstrip('.').casefold() not in extensions:
-                            continue
-                        if filters.get('min_size') and metadata.st_size < filters['min_size']:
-                            continue
-                        if filters.get('max_size') and metadata.st_size > filters['max_size']:
-                            continue
-                        if filters.get('start_time') and metadata.st_mtime < filters['start_time']:
-                            continue
-                        if filters.get('end_time') and metadata.st_mtime > filters['end_time']:
+                        if not stat.S_ISREG(metadata.st_mode) or not matches(path, metadata):
                             continue
                         if len(result['items']) == limit:
                             result.update(truncated=True, complete=False)

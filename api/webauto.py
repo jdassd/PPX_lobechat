@@ -11,7 +11,7 @@
   - 线程模型：Playwright 同步对象是线程亲和的，必须在创建它的同一线程里使用。
     因此：
       * 点选会话（pick）在一个独立后台线程里完整跑（启动→开浏览器→注入→等用户→关闭）；
-      * 采集任务（run）在另一个独立后台线程里完整跑；
+      * 采集请求交由当前点选线程处理，调用方只等待结果
       * 主线程（pywebview 调用的方法）只做：启停线程、读写用锁保护的共享状态。
   - 浏览器内核首次使用自动下载（playwright install chromium，subprocess）。
 """
@@ -25,13 +25,13 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
 from api.core.context import current_context, publish_output
-from api.core.outputs import write_output
+from api.core.web_pages import next_page, public_error, read_list
+from api.core.web_tables import columns_for, export_table, has_values, prepare_table
 from api.core.store import StateStore
 from api.utils import api_error, api_success
 from pyapp.config.config import Config
@@ -582,6 +582,7 @@ class WebAutoTool:
 
     # 共享状态延迟初始化（避免与多重继承的 __init__ 冲突）
     _wa_lock: Optional[threading.Lock] = None
+    _wa_init_guard = threading.Lock()
 
     # ------------------------------------------------------------------ #
     # 浏览器内核下载源（国内 / 海外多地址，避免单一地址下载失败）
@@ -626,19 +627,24 @@ class WebAutoTool:
     # ------------------------------------------------------------------ #
     def _wa_ensure(self) -> None:
         """惰性初始化共享状态（线程锁、状态字典）。"""
-        if getattr(self, '_wa_lock', None) is not None:
-            return
-        self._wa_lock = threading.Lock()
+        if self._wa_lock is None:
+            with self._wa_init_guard:
+                if self._wa_lock is None:
+                    self._wa_initialize()
+                    self._wa_lock = threading.Lock()
+
+    def _wa_initialize(self):
         # 点选会话状态
         self._wa_pick: Dict[str, Any] = self._wa_blank_pick()
         self._wa_pick_thread: Optional[threading.Thread] = None
         self._wa_pick_stop = threading.Event()
         # 采集任务状态
         self._wa_run: Dict[str, Any] = self._wa_blank_run()
-        self._wa_run_thread: Optional[threading.Thread] = None
+        self._wa_driver = None
         self._wa_run_stop = threading.Event()
-        # 同一浏览器会话内的采集请求（None=空闲）：由前端置入，点选线程取走执行，
-        # 从而复用用户已通过 CF/登录的会话，彻底规避反爬检测。
+        self._wa_active_cancel = None
+        self._wa_waiter = None
+        # 浏览器对象始终由点选会话线程持有，处理完请求后释放。
         self._wa_collect_req: Optional[Dict[str, Any]] = None
         # 浏览器内核下载状态
         self._wa_install: Dict[str, Any] = {
@@ -965,18 +971,22 @@ class WebAutoTool:
             if not self._wa_chromium_installed():
                 return api_error('浏览器内核尚未安装，请先点击「下载浏览器内核」')
             with self._wa_lock:
-                if self._wa_pick.get('active'):
-                    return api_error('已有一个点选会话在进行中，请先取消或完成')
-                if self._wa_run.get('running'):
+                owner = self._wa_pick_thread
+                if owner is not None and owner.is_alive():
+                    if self._wa_pick_stop.is_set():
+                        return api_error('前一个点选窗口仍在关闭，请稍后重试', closing=True)
+                    return api_error('已有一个点选会话在进行中，请先关闭')
+                if self._wa_run.get('running') or self._wa_waiter is not None:
                     return api_error('正在采集中，无法同时点选')
-                self._wa_pick = self._wa_blank_pick()
-                self._wa_pick['active'] = True
-                self._wa_pick['url'] = url
-            self._wa_pick_stop.clear()
-            self._wa_pick_thread = threading.Thread(
-                target=self._wa_pick_worker, args=(url,), daemon=True,
-            )
-            self._wa_pick_thread.start()
+                self._wa_pick = {**self._wa_blank_pick(), 'active': True, 'url': url}
+                self._wa_pick_stop = threading.Event()
+                self._wa_pick_thread = threading.Thread(target=self._wa_pick_worker, args=(url,), daemon=True)
+                try:
+                    self._wa_pick_thread.start()
+                except Exception:
+                    self._wa_pick['active'] = False
+                    self._wa_pick_thread = None
+                    raise
             return api_success('点选已启动')
         except Exception as exc:
             return api_error(f'启动点选失败：{exc}')
@@ -995,6 +1005,8 @@ class WebAutoTool:
                     pass
                 return True
 
+            if self._wa_pick_stop.is_set():
+                return
             playwright = sync_playwright().start()
             # This driver is owned exclusively by this collection session.
             self._wa_driver = playwright._impl_obj._connection._transport._proc
@@ -1003,6 +1015,8 @@ class WebAutoTool:
             browser = context = playwright.chromium.launch_persistent_context(
                 str(profile), **self._wa_pick_launch_options(),
             )
+            if self._wa_pick_stop.is_set():
+                return
             context.set_default_timeout(5000)
             context.set_default_navigation_timeout(15000)
             context.add_init_script(_STEALTH_INIT)
@@ -1035,6 +1049,8 @@ class WebAutoTool:
             page.on('framenavigated', reinject)
 
             try:
+                if self._wa_pick_stop.is_set():
+                    return
                 page.goto(url, wait_until='domcontentloaded', timeout=60000)
             except Exception:
                 # 加载超时也继续，让用户能在已渲染的部分上点选
@@ -1082,9 +1098,13 @@ class WebAutoTool:
             except Exception:
                 pass
             with self._wa_lock:
+                if self._wa_pick_stop.is_set():
+                    self._wa_pick = self._wa_blank_pick()
                 self._wa_pick['active'] = False
+                self._wa_driver = None
+                self._wa_collect_req = None
                 if self._wa_run.get('running'):
-                    self._wa_run.update(running=False, done=True, success=False, error='浏览器会话已关闭，请重新打开后重试')
+                    self._wa_run.update(running=False, stopping=False, done=True, success=False, error='浏览器会话已关闭，请重新打开后重试')
 
     def _wa_handle_pick_event(self, payload: Dict[str, Any]) -> None:
         """处理来自页面的点选事件，更新加锁的共享状态。"""
@@ -1163,6 +1183,7 @@ class WebAutoTool:
                 st = self._wa_pick
                 return api_success(
                     active=bool(st['active']),
+                    closing=bool(self._wa_pick_stop.is_set() and self._wa_pick_thread and self._wa_pick_thread.is_alive()),
                     url=st['url'],
                     mode=st['mode'],
                     container=st['container'],
@@ -1185,16 +1206,22 @@ class WebAutoTool:
         """关闭浏览器会话、停止采集、清空状态。"""
         try:
             self._wa_ensure()
-            # 同时停止可能正在进行的会话内采集
-            self._wa_run_stop.set()
-            self._wa_pick_stop.set()
-            thread = self._wa_pick_thread
-            if thread is not None:
-                thread.join(timeout=8)
             with self._wa_lock:
-                self._wa_pick = self._wa_blank_pick()
-                self._wa_collect_req = None
-            return api_success('已关闭浏览器')
+                owner = self._wa_pick_thread
+                self._wa_pick_stop.set()
+                if self._wa_run.get('running'):
+                    self._wa_request_stop_locked()
+            # Navigation can still be waiting. The worker alone releases the
+            # profile, so never advertise it as available until it has exited.
+            if owner is not None:
+                owner.join(timeout=0.3)
+            with self._wa_lock:
+                if owner is self._wa_pick_thread:
+                    if owner and owner.is_alive():
+                        return api_success('正在关闭点选浏览器', closing=True)
+                    self._wa_pick = self._wa_blank_pick()
+                    self._wa_collect_req = None
+            return api_success('已关闭浏览器', closing=False)
         except Exception as exc:
             return api_error(f'关闭失败：{exc}')
 
@@ -1212,6 +1239,8 @@ class WebAutoTool:
             self._wa_ensure()
             with self._wa_lock:
                 st = self._wa_pick
+                if not st['active'] or self._wa_pick_stop.is_set():
+                    return api_error('当前点选窗口已关闭或正在关闭，请重新打开')
                 st['done'] = True
                 config = {
                     'url': st['url'],
@@ -1237,20 +1266,41 @@ class WebAutoTool:
     # ------------------------------------------------------------------ #
     def webauto_collect(self, options=None):
         """Task queue adapter; the browser stays on its owning session thread."""
+        self._wa_ensure()
+        # Keep a sample from resetting the shared status in the short interval
+        # between the session finishing and the queue reading the final result.
+        with self._wa_lock:
+            if self._wa_waiter is not None:
+                return api_error('已有采集任务在进行中，请等待处理结束')
+            self._wa_waiter = threading.get_ident()
+        try:
+            return self._wa_wait_collection(options)
+        finally:
+            with self._wa_lock:
+                self._wa_waiter = None
+
+    def _wa_wait_collection(self, options):
+        context = current_context()
+        if context and context.cancel.is_set():
+            return api_error('采集已取消')
         started = self.webauto_collect_start(options)
         if started.get('code') != 0:
             return started
-        context = current_context()
-        self._wa_active_cancel = context.cancel if context else None
         cancel_started = None
         while True:
             if context and context.cancel.is_set():
-                self._wa_run_stop.set()
+                with self._wa_lock:
+                    if not self._wa_run['running'] or self._wa_active_cancel is not context.cancel:
+                        driver_process = None
+                    else:
+                        self._wa_request_stop_locked()
+                        driver_process = getattr(self, '_wa_driver', None) if self._wa_run['running'] else None
                 cancel_started = cancel_started or time.monotonic()
-                if time.monotonic() - cancel_started > 2 and getattr(self, '_wa_driver', None):
+                if (time.monotonic() - cancel_started > 2 and driver_process is not None
+                        and getattr(driver_process, 'returncode', None) is None):
                     import psutil
                     try:
-                        driver = psutil.Process(self._wa_driver.pid)
+                        driver = psutil.Process(driver_process.pid)
                         if driver.ppid() == os.getpid():
                             owned = driver.children(recursive=True) + [driver]
                             for process in reversed(owned):
@@ -1266,37 +1316,102 @@ class WebAutoTool:
                                     pass
                     except psutil.Error:
                         pass
-                    self._wa_driver = None
-                    self._wa_pick_stop.set()
+                    with self._wa_lock:
+                        if self._wa_driver is driver_process:
+                            self._wa_driver = None
+                            self._wa_pick_stop.set()
             state = self.webauto_run_status()
+            if state.get('code') != 0:
+                return state
             if context:
                 limit = int(((options or {}).get('pagination') or {}).get('maxPages') or 1)
                 context.emit(progress=None, current=state.get('page', 0), total=limit,
                              message=f'第 {state.get("page", 0)} 页，已采集 {state.get("total", 0)} 条')
             if state.get('done'):
-                self._wa_active_cancel = None
+                with self._wa_lock:
+                    if context and self._wa_active_cancel is context.cancel:
+                        self._wa_active_cancel = None
                 if state.get('outputPath'):
                     publish_output(state['outputPath'])
-                partial = bool(state.get('total') and not state.get('success'))
+                # Samples have no durable result. A failed sample or a page of
+                # blank rows must never count as a completed partial collection.
+                partial = bool(not (options or {}).get('sampleOnly') and not state.get('success')
+                               and state.get('total') and (state.get('resultId') or state.get('outputPath')))
                 return {**state, 'code': 0 if state.get('success') or partial else -1, 'partial': partial,
                         'msg': state.get('error') or f'采集完成，共 {state.get("total", 0)} 条',
                         'errorCode': 'COLLECTION_FAILED' if not state.get('success') else None}
             time.sleep(0.15)
 
     def webauto_collect_preview(self, options=None):
-        return self.webauto_collect({**(options or {}), 'pagination': {'enabled': False, 'maxPages': 1},
+        return self.webauto_collect({**(options or {}), 'retryResultId': '', 'pagination': {'enabled': False, 'maxPages': 1},
                                      'limit': 10, 'export': {}, 'sampleOnly': True})
+
+    @staticmethod
+    def _wa_result_revision(result):
+        return str(result.get('updatedAt') or 0) + '-' + str(len(result.get('rows') or []))
+
+    @classmethod
+    def _wa_summary(cls, result):
+        if not isinstance(result, dict) or not has_values(result.get('rows')):
+            return None
+        rows = result['rows']
+        return {
+            'id': str(result.get('id') or 'legacy'), 'updatedAt': result.get('updatedAt') or 0,
+            'total': len(rows), 'columns': columns_for(rows, result.get('columns')),
+            'partial': bool(result.get('partial')), 'revision': cls._wa_result_revision(result),
+            'failureCount': len(result.get('detailFailures') or []),
+        }
+
+    def _wa_summaries(self):
+        items = StateStore(Config.appDataDir).record_summaries(
+            'webauto', 'collections', Path(Config.appDataDir) / 'webauto' / 'results.json',
+            self._wa_summary, latest_key='result',
+        )
+        return sorted(items, key=lambda item: item['updatedAt'], reverse=True)
+
+    def _wa_result(self, options):
+        result_id = str(options.get('resultId') or '')
+        if not result_id:
+            items = self._wa_summaries()
+            result_id = items[0]['id'] if items else ''
+        result = StateStore(Config.appDataDir).record(
+            'webauto', 'collections', result_id, latest_key='result',
+            legacy_path=Path(Config.appDataDir) / 'webauto' / 'results.json',
+        )
+        if not result or not has_values(result.get('rows')):
+            raise ValueError('找不到所选的采集结果，请刷新记录后重新选择')
+        if options.get('revision') and options['revision'] != self._wa_result_revision(result):
+            raise ValueError('采集结果已变化，请刷新预览后再导出')
+        return result
+
+    def webauto_results(self):
+        """Saved collections are local. No browser session is required."""
+        try:
+            return api_success('已读取本机采集记录', items=self._wa_summaries())
+        except Exception as exc:
+            return api_error(f'读取本机采集记录失败：{exc}')
+
+    def webauto_result_preview(self, options=None):
+        try:
+            options = options or {}
+            if not options.get('resultId'):
+                raise ValueError('请先选择采集记录')
+            result = self._wa_result(options)
+            offset = max(0, int(options.get('offset') or 0))
+            limit = min(100, max(1, int(options.get('limit') or 30)))
+            view = prepare_table(result, options.get('view'), window=(offset, offset + limit))
+            return api_success('已生成导出预览', **view, revision=self._wa_result_revision(result))
+        except Exception as exc:
+            return api_error(f'预览失败：{exc}')
 
     def webauto_export(self, options=None):
         try:
-            stored = StateStore(Config.appDataDir).load('webauto', Path(Config.appDataDir) / 'webauto' / 'results.json', {})
-            result_id = (options or {}).get('resultId')
-            result = next((item for item in stored.get('collections', []) if item.get('id') == result_id), {}) if result_id else stored.get('result') or {}
-            rows = result.get('rows') or []
-            if not rows:
-                return api_error('没有可导出的采集结果，请先完成正式采集')
-            output = self._wa_export(rows, result.get('columns') or [], options or {})
-            return api_success('采集结果已导出', outputPath=output, total=len(rows))
+            options = options or {}
+            result = self._wa_result(options)
+            view = prepare_table(result, options.get('view'))
+            output = self._wa_export(view['rows'], view['columns'], {**options, 'format': options.get('format') or 'excel'})
+            return api_success('采集结果已导出', outputPath=output, total=view['total'], sourceCount=view['sourceCount'],
+                               resultId=result.get('id') or 'legacy')
         except Exception as exc:
             return api_error(f'导出失败：{exc}', errorCode='EXPORT_FAILED')
 
@@ -1309,17 +1424,17 @@ class WebAutoTool:
         try:
             self._wa_ensure()
             options = options or {}
+            retry_id = options.get('retryResultId')
+            previous = self._wa_result({'resultId': retry_id}) if retry_id else None
             with self._wa_lock:
-                if not self._wa_pick.get('active'):
+                if self._wa_pick_stop.is_set() or not self._wa_pick.get('active'):
                     return api_error('浏览器会话未打开，请先点击「打开浏览器开始点选」')
-                if self._wa_run.get('running'):
+                if self._wa_run.get('running') or self._wa_waiter not in (None, threading.get_ident()):
                     return api_error('已有采集任务在进行中')
                 if self._wa_collect_req is not None:
                     return api_error('采集正在排队启动，请稍候')
-                if options.get('retryResultId'):
-                    stored = StateStore(Config.appDataDir).load('webauto', Path(Config.appDataDir) / 'webauto/results.json', {})
-                    previous = next((item for item in stored.get('collections', []) if item.get('id') == options['retryResultId']), None)
-                    if not previous or not previous.get('config'):
+                if retry_id:
+                    if not previous.get('config'):
                         return api_error('此记录缺少续采信息，请重新验证样本后采集')
                     config = {**previous['config'], '_resumeRows': previous['rows'], '_resume': previous.get('resume', {}),
                               '_retryDetails': previous.get('detailFailures', [])}
@@ -1327,6 +1442,29 @@ class WebAutoTool:
                     config = self._wa_build_collect_config(options)
                 if not config['fields']:
                     return api_error('请先在浏览器里点选至少一个字段')
+                if not options.get('retryResultId'):
+                    selected_fields = config['fields'] + (config['detail']['fields'] if config['detail']['enabled'] else [])
+                    names = [str(field.get('name') or '').strip().casefold() for field in selected_fields]
+                    if not all(names) or len(names) != len(set(names)):
+                        return api_error('请为每列填写不同的字段名，包含启用的详情字段')
+                    detail = config['detail']
+                    if (options.get('detail') or {}).get('enabled'):
+                        if not detail['enabled'] or not any(
+                                field['name'] == detail['linkField'] and field.get('attr') == 'href'
+                                for field in config['fields']):
+                            return api_error('详情入口或详情字段已经变化，请重新点选并验证样本')
+                    if (options.get('pagination') or {}).get('enabled') and not config['pagination']['enabled']:
+                        return api_error('下一页按钮已经变化，请重新点选并验证样本')
+                    pagination = config['pagination']
+                    if pagination['enabled'] and not (
+                            1 <= pagination['maxPages'] <= 500 and 0 <= pagination['waitMs'] <= 20000):
+                        return api_error('翻页范围为 1 至 500 页，翻页等待时间为 0 至 20000 毫秒')
+                    if not 0 <= config['limit'] <= 100000:
+                        return api_error('采集上限应为 0 至 100000 行，0 表示不限行数')
+                task = current_context()
+                if task and task.cancel.is_set():
+                    return api_error('采集已取消')
+                self._wa_active_cancel = task.cancel if task else None
                 self._wa_run = self._wa_blank_run()
                 self._wa_run['running'] = True
                 self._wa_run['createdAt'] = time.time()
@@ -1355,8 +1493,10 @@ class WebAutoTool:
         fields = []
         for f in st['fields']:
             fid = str(f.get('id', ''))
+            if isinstance(options.get('fields'), list) and fid and fid not in name_by_id:
+                continue
             fields.append({
-                'name': name_by_id.get(fid) or f.get('name', ''),
+                'name': str(name_by_id.get(fid, f.get('name')) or '').strip(),
                 'selector': f.get('selector', ''),
                 'attr': attr_by_id.get(fid, f.get('attr', '')),
             })
@@ -1379,8 +1519,10 @@ class WebAutoTool:
         detail_fields = []
         for f in st['detailFields']:
             fid = str(f.get('id', ''))
+            if isinstance(detail_options, list) and fid and fid not in detail_name_by_id:
+                continue
             detail_fields.append({
-                'name': detail_name_by_id.get(fid) or f.get('name', ''),
+                'name': str(detail_name_by_id.get(fid, f.get('name')) or '').strip(),
                 'selector': f.get('selector', ''),
                 'attr': detail_attr_by_id.get(fid, f.get('attr', '')),
             })
@@ -1391,16 +1533,17 @@ class WebAutoTool:
                 'enabled': bool(pg_opt.get('enabled')) and bool(st['pagination']),
                 'selector': st['pagination'],
                 'maxPages': int(pg_opt.get('maxPages') or 1),
-                'waitMs': int(pg_opt.get('waitMs') or 1000),
+                'waitMs': int(pg_opt['waitMs']) if pg_opt.get('waitMs') is not None else 1000,
             },
             'detail': {
                 'enabled': bool(detail_opt.get('enabled')) and bool(detail_fields),
-                'linkField': detail_opt.get('linkField') or st['detailLinkField'],
+                'linkField': str(detail_opt.get('linkField', st['detailLinkField']) or '').strip(),
                 'fields': detail_fields,
             },
             'limit': int(options.get('limit') or 0),
             'export': options.get('export') or {},
             'sampleOnly': bool(options.get('sampleOnly')),
+            '_expectedSample': options.get('sampleRevision') if not options.get('sampleOnly') else '',
         }
 
     @staticmethod
@@ -1430,8 +1573,13 @@ class WebAutoTool:
         with self._wa_lock:
             self._wa_run['columns'] = list(columns)
         try:
-            container = (config.get('container') or '').strip()
             fields = config.get('fields') or []
+
+            def current_snapshot():
+                verification_error = self._wa_google_verification_error(page.url)
+                if verification_error:
+                    raise ValueError(verification_error)
+                return read_list(page, config, self._wa_extract_block)
             pagination = config.get('pagination') or {}
             detail = config.get('detail') or {}
             limit = int(config.get('limit') or 0)
@@ -1440,81 +1588,76 @@ class WebAutoTool:
             pg_enabled = bool(pagination.get('enabled'))
             pg_selector = (pagination.get('selector') or '').strip()
             pg_max = int(pagination.get('maxPages') or 1)
-            pg_wait = int(pagination.get('waitMs') or 1000)
 
             detail_enabled = bool(detail.get('enabled'))
             detail_link_field = detail.get('linkField') or ''
             detail_fields = detail.get('fields') or []
 
             for failure in config.get('_retryDetails', []):
-                if self._wa_run_stop.is_set():
+                if self._wa_should_stop() or not failure.get('url'):
                     detail_failures.append(failure)
                     continue
                 try:
                     self._wa_scrape_detail(context, failure['url'], detail_fields, rows[failure['row']])
                 except Exception as exc:
                     detail_failures.append({**failure, 'error': str(exc)})
-            if resume.get('url') and not resume.get('completed') and page.url != resume['url']:
+            if not self._wa_should_stop() and resume.get('url') and not resume.get('completed') and page.url != resume['url']:
                 page.goto(resume['url'], wait_until='domcontentloaded', timeout=15000)
             current_page = max(0, int(resume.get('page') or 1) - 1)
             skip_rows = int(resume.get('offset') or 0)
-            expected_sample = resume.get('sample')
-            while not self._wa_run_stop.is_set() and not resume.get('completed'):
+            visited = list(resume.get('visited') or [])
+            snapshot = None
+            if not self._wa_should_stop() and not resume.get('completed'):
+                page.wait_for_timeout(300)
+                snapshot = current_snapshot()
+                expected = config.get('_expectedSample')
+                if expected and expected != snapshot.revision:
+                    raise ValueError('当前页面、列表或字段已与验证时不同，请返回预期起始页并重新验证样本')
+                old = resume.get('sample')
+                if skip_rows and (skip_rows > len(snapshot.blocks)
+                                  or (resume.get('revision') and resume['revision'] != snapshot.revision)
+                                  or (old is not None and snapshot.sample[:len(old)] != old)):
+                    raise ValueError('续采页面的内容或登录状态已变化，已保留原结果，请重新验证样本')
+                if config.get('sampleOnly'):
+                    with self._wa_lock:
+                        self._wa_run['sampleRevision'] = snapshot.revision
+
+            while snapshot and not self._wa_should_stop():
+                if snapshot.content in visited:
+                    raise ValueError('翻页后出现已采集的列表，已保留之前的结果并停止，避免重复录入')
                 current_page += 1
-                resume = {**resume, 'url': page.url, 'page': current_page, 'offset': skip_rows, 'completed': False}
+                resume = {'url': snapshot.url, 'page': current_page, 'offset': skip_rows,
+                          'completed': False, 'sample': snapshot.sample[:3], 'revision': snapshot.revision,
+                          'visited': list(visited)}
                 with self._wa_lock:
                     self._wa_run['page'] = current_page
-                try:
-                    page.wait_for_timeout(300)
-                except Exception:
-                    pass
-
-                verification_error = self._wa_google_verification_error(page.url)
-                if verification_error:
-                    raise ValueError(verification_error)
-
-                # 抓取当前页的所有列表块
-                blocks = []
-                if container:
-                    try:
-                        blocks = page.query_selector_all(container)
-                    except Exception:
-                        blocks = []
-                if container and not blocks:
-                    raise ValueError('列表选择器未命中，请检查登录状态和页面结构')
-                if not blocks:
-                    blocks = [page]
-                sample = [self._wa_extract_block(block, fields) for block in blocks[:3]]
-                if skip_rows and expected_sample is not None and sample != expected_sample:
-                    raise ValueError('续采页面的内容或登录状态已变化，已保留原结果，请重新验证样本')
-                resume['sample'] = sample
-
-                for block_index, block in enumerate(blocks):
+                for block_index, block in enumerate(snapshot.blocks):
                     if block_index < skip_rows:
                         continue
-                    if self._wa_run_stop.is_set():
+                    if self._wa_should_stop():
                         break
                     if limit and len(rows) >= limit:
                         break
-                    record = self._wa_extract_block(block, fields)
-
-                    # 详情页采集
-                    if detail_enabled and detail_link_field and block is not page:
+                    if page.url != snapshot.url:
+                        raise ValueError('当前页面已切换，已停止采集，请核对保留的结果')
+                    record = (dict(snapshot.sample[block_index]) if block_index < len(snapshot.sample)
+                              else self._wa_extract_block(block, fields))
+                    if detail_enabled:
                         href = self._wa_block_link(block, fields, detail_link_field)
-                        if href:
-                            detail_url = self._wa_abs_url(page.url, href)
-                            try:
-                                self._wa_scrape_detail(context, detail_url, detail_fields, record)
-                            except Exception as exc:
-                                detail_failures.append({'url': detail_url, 'row': len(rows), 'error': str(exc)})
+                        detail_url = self._wa_abs_url(snapshot.url, href) if href else ''
+                        try:
+                            self._wa_scrape_detail(context, detail_url, detail_fields, record)
+                        except Exception as exc:
+                            detail_failures.append({'url': detail_url, 'row': len(rows), 'error': str(exc)})
 
                     rows.append(record)
                     resume['offset'] = block_index + 1
                     with self._wa_lock:
                         self._wa_run['total'] = len(rows)
-                        self._wa_run['rows'] = [dict(r) for r in rows[:50]]
+                        if len(rows) <= 50:
+                            self._wa_run['rows'] = [dict(r) for r in rows]
 
-                if self._wa_run_stop.is_set():
+                if self._wa_should_stop():
                     break
                 if limit and len(rows) >= limit:
                     resume['completed'] = True
@@ -1530,22 +1673,23 @@ class WebAutoTool:
                 if not config.get('sampleOnly'):
                     self._wa_save_result(rows, columns, partial=True, config=snapshot_config, resume=resume, detailFailures=detail_failures)
                 try:
-                    nxt = page.query_selector(pg_selector)
-                    if not nxt:
-                        resume['completed'] = True
-                        break
-                    nxt.click()
-                    page.wait_for_timeout(max(0, pg_wait))
-                    skip_rows, expected_sample = 0, None
+                    following = next_page(page, config, snapshot, current_snapshot, self._wa_should_stop)
                 except Exception as exc:
                     raise ValueError(f'翻页失败，已保留当前结果：{exc}') from exc
+                if following is None:
+                    resume['completed'] = not self._wa_should_stop()
+                    break
+                visited.append(snapshot.content)
+                skip_rows, snapshot = 0, following
 
             # 导出
             output_path = ''
-            if not rows or not any(any(str(value).strip() for value in row.values()) for row in rows):
+            if not has_values(rows):
+                if self._wa_should_stop():
+                    raise ValueError('采集已停止，未得到可保留的有效内容')
                 raise ValueError('没有采集到有效内容，请检查字段选择器或登录状态')
             if not config.get('sampleOnly'):
-                self._wa_save_result(rows, columns, partial=bool(detail_failures or self._wa_run_stop.is_set()), config=snapshot_config, resume=resume, detailFailures=detail_failures)
+                self._wa_save_result(rows, columns, partial=bool(detail_failures or self._wa_should_stop()), config=snapshot_config, resume=resume, detailFailures=detail_failures)
             try:
                 output_path = self._wa_export(rows, columns, export)
             except Exception as exc:
@@ -1554,8 +1698,13 @@ class WebAutoTool:
 
             with self._wa_lock:
                 if detail_failures:
-                    self._wa_run['error'] = f'{len(detail_failures)} 条详情采集失败，可在任务中心重试失败项'
-                if self._wa_run_stop.is_set():
+                    if config.get('sampleOnly') or any(not item['url'] for item in detail_failures):
+                        tip = '请检查详情链接和字段后重新验证样本'
+                    else:
+                        tip = '可在任务中心重试失败项'
+                    explanation = f'{len(detail_failures)} 条详情采集失败，{tip}'
+                    self._wa_run['error'] = '。'.join(filter(None, [self._wa_run.get('error'), explanation]))
+                if self._wa_should_stop():
                     self._wa_run['error'] = '采集已停止，已保留完成的记录'
                 self._wa_run['running'] = False
                 self._wa_run['stopping'] = False
@@ -1565,15 +1714,25 @@ class WebAutoTool:
                 self._wa_run['rows'] = [dict(r) for r in rows[:50]]
                 self._wa_run['outputPath'] = output_path
         except Exception as exc:
-            if not config.get('sampleOnly'):
-                self._wa_save_result(rows, columns, partial=True, config=snapshot_config, resume=resume, detailFailures=detail_failures)
+            if not has_values(rows):
+                rows = []
+            if rows and not config.get('sampleOnly'):
+                try:
+                    self._wa_save_result(rows, columns, partial=True, config=snapshot_config, resume=resume, detailFailures=detail_failures)
+                except Exception as save_error:
+                    exc = RuntimeError(f'{exc}。本机记录保存失败：{save_error}')
             with self._wa_lock:
                 self._wa_run['running'] = False
                 self._wa_run['stopping'] = False
                 self._wa_run['done'] = True
                 self._wa_run['success'] = False
-                self._wa_run['error'] = f'采集异常：{exc}'
-                self._wa_run['failures'] = [*self._wa_run.get('failures', []), {'input': resume.get('url', ''), 'error': str(exc), 'errorCode': 'COLLECTION_FAILED'}]
+                message = public_error(exc)
+                self._wa_run['error'] = f'采集异常：{message}'
+                self._wa_run['failures'] = [
+                    *self._wa_run.get('failures', []), {
+                        'input': f'第 {resume.get("page") or 1} 页', 'error': message, 'errorCode': 'COLLECTION_FAILED',
+                    },
+                ]
                 self._wa_run['total'] = len(rows)
                 self._wa_run['rows'] = [dict(row) for row in rows[:50]]
 
@@ -1655,7 +1814,10 @@ class WebAutoTool:
                           record: Dict[str, Any]) -> None:
         """在新标签页打开详情链接，抓取详情字段后合并进 record。"""
         if not detail_url:
-            return
+            raise ValueError('未找到详情链接，请核对入口字段')
+        address = urlsplit(detail_url)
+        if address.scheme not in {'https', 'http'} or not address.hostname:
+            raise ValueError('详情链接不是有效网页地址')
         tab = None
         try:
             tab = context.new_page()
@@ -1683,7 +1845,8 @@ class WebAutoTool:
                 except Exception:
                     value = ''
                 record[name] = value
-            if detail_fields and not matched:
+            if detail_fields and (not matched or not any(str(record.get(field.get('name')) or '').strip()
+                                                          for field in detail_fields)):
                 raise ValueError('详情字段未命中，请检查登录状态或字段选择器')
         finally:
             try:
@@ -1697,77 +1860,22 @@ class WebAutoTool:
     # ------------------------------------------------------------------ #
     @staticmethod
     def _wa_export(rows: List[Dict[str, Any]], columns: List[str], export: Dict[str, Any]) -> str:
-        """将采集结果导出为 excel(.xlsx) 或 word(.docx)。返回最终文件路径。"""
-        if not export:
-            return ''
-        fmt = str(export.get('format') or 'excel').lower()
-        output_dir = export.get('outputDir') or str(Path.home())
-        out_dir = Path(output_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        file_name = str(export.get('fileName') or '').strip()
-        if not file_name:
-            file_name = f'webauto_{datetime.now().strftime("%Y%m%d_%H%M%S")}'
-
-        if not columns:
-            # 兜底：从数据里收集列
-            seen: List[str] = []
-            for r in rows:
-                for k in r.keys():
-                    if k not in seen:
-                        seen.append(k)
-            columns = seen
-
-        if fmt == 'word':
-            from docx import Document
-            if not file_name.lower().endswith('.docx'):
-                file_name += '.docx'
-            dest = out_dir / file_name
-            doc = Document()
-            table = doc.add_table(rows=1, cols=max(1, len(columns)))
-            try:
-                table.style = 'Table Grid'
-            except Exception:
-                pass
-            hdr = table.rows[0].cells
-            for i, col in enumerate(columns):
-                hdr[i].text = str(col)
-            for r in rows:
-                cells = table.add_row().cells
-                for i, col in enumerate(columns):
-                    cells[i].text = str(r.get(col, ''))
-            dest = write_output(dest, lambda target: doc.save(str(target)))
-            return str(dest)
-
-        # 默认 excel
-        from openpyxl import Workbook
-        if not file_name.lower().endswith('.xlsx'):
-            file_name += '.xlsx'
-        dest = out_dir / file_name
-        wb = Workbook()
-        ws = wb.active
-        ws.title = '采集结果'
-        ws.append([str(c) for c in columns])
-        try:
-            for r in rows:
-                ws.append([str(r.get(c, '')) for c in columns])
-                for cell in ws[ws.max_row]:
-                    cell.data_type = 's'
-            dest = write_output(dest, lambda target: wb.save(str(target)))
-        finally:
-            wb.close()
-        return str(dest)
+        return export_table(rows, columns, export)
 
     def _wa_save_result(self, rows, columns, partial=False, **metadata):
         import uuid
+        if not has_values(rows):
+            return
         store = StateStore(Config.appDataDir)
-        data = store.load('webauto', Path(Config.appDataDir) / 'webauto' / 'results.json', {})
         result_id = self._wa_run.get('resultId') or uuid.uuid4().hex
-        self._wa_run['resultId'] = result_id
-        self._wa_run['failures'] = [{'input': item['url'], 'error': item['error'], 'errorCode': 'DETAIL_FAILED'} for item in metadata.get('detailFailures', [])]
         result = {'id': result_id, 'rows': rows, 'columns': columns, 'updatedAt': time.time(), 'partial': partial, **metadata}
-        data['collections'] = [item for item in data.get('collections', []) if item.get('id') != result_id] + [result]
-        data['result'] = result
-        store.save('webauto', data)
+        store.save_record('webauto', 'collections', result, Path(Config.appDataDir) / 'webauto' / 'results.json',
+                          latest_key='result', summary=self._wa_summary(result))
+        with self._wa_lock:
+            self._wa_run['resultId'] = result_id
+            self._wa_run['failures'] = [{'input': f'第 {item["row"] + 1} 行',
+                                         'error': public_error(item['error']), 'errorCode': 'DETAIL_FAILED'}
+                                        for item in metadata.get('detailFailures', [])]
 
     # ------------------------------------------------------------------ #
     # 9. 采集状态（前端轮询）
@@ -1791,6 +1899,7 @@ class WebAutoTool:
                     error=st['error'],
                     createdAt=st.get('createdAt', 0),
                     resultId=st.get('resultId', ''),
+                    sampleRevision=st.get('sampleRevision', ''),
                     failures=list(st.get('failures', [])),
                 )
         except Exception as exc:
@@ -1799,17 +1908,30 @@ class WebAutoTool:
     # ------------------------------------------------------------------ #
     # 10. 停止采集
     # ------------------------------------------------------------------ #
+    def _wa_should_stop(self):
+        # ContextVars are thread-local. The session thread needs the event
+        # belonging to this operation, not its own empty current_context().
+        cancel = self._wa_active_cancel
+        return self._wa_run_stop.is_set() or (cancel is not None and cancel.is_set())
+
+    def _wa_request_stop_locked(self):
+        self._wa_run_stop.set()
+        self._wa_run['stopping'] = True
+        if self._wa_active_cancel is not None:
+            self._wa_active_cancel.set()
+        if self._wa_collect_req is not None:
+            # The session has not claimed it yet. Do not let this request start
+            # after its queued operation has been canceled.
+            self._wa_collect_req = None
+            self._wa_run.update(running=False, stopping=False, done=True, success=False, error='已取消待开始的采集')
+
     def webauto_stop(self):
         """请求停止采集；采集线程会先导出当前已收集的结果。"""
         try:
             self._wa_ensure()
             with self._wa_lock:
                 if self._wa_run.get('running') and not self._wa_run.get('done'):
-                    self._wa_run['stopping'] = True
-                    self._wa_run_stop.set()
-                    cancellation = getattr(self, '_wa_active_cancel', None)
-                    if cancellation is not None:
-                        cancellation.set()
+                    self._wa_request_stop_locked()
                     return api_success('正在停止采集，完成当前结果导出后结束')
             return api_success('采集已结束')
         except Exception as exc:

@@ -1,170 +1,153 @@
 <script setup>
 import { useDraft } from '../../../utils/workspace'
-import { ref } from 'vue'
-import { ElMessage } from 'element-plus'
-import { callApi as pyCall, callApiRaw, hasPyApi } from '@/utils/pyapi'
-
-const loading = ref(false)
-const transactionId = ref('')
-const undo = async () => {
-  const response = await pyCall('file_classify_undo', { directory: state.directory, transactionId: transactionId.value })
-  if (response.ok) {
-    ElMessage.success(response.message)
-    if (!response.data.skipped?.length) transactionId.value = ''
-  } else ElMessage.error(response.message)
-}
+import BatchSource from './BatchSource.vue'
+import FileReview from './FileReview.vue'
+import HistoryPicker from './HistoryPicker.vue'
+import { openPath, parseExtensions, useFileBatch } from './useFileBatch'
 
 const state = useDraft('file/parts/ClassifyPanel/state', {
   directory: '',
   targetDir: '',
+  keyword: '',
+  extensions: '',
   mode: 'type',
+  typeMap: '',
+  dateFormat: '%Y-%m',
   operation: 'copy',
   recursive: true,
   conflictPolicy: 'rename',
-  result: [],
-  summary: null,
-  categories: []
+  history: null
 })
-
-const ensurePyReady = () => {
-  if (!hasPyApi()) {
-    ElMessage.warning('该功能需在桌面客户端中使用')
-    return false
-  }
-  return true
-}
-
-const selectClassifySource = async () => {
-  if (!ensurePyReady()) return
-  const dir = await callApiRaw('system_pySelectDirDialog', state.directory)
-  if (dir) {
-    state.directory = dir
-  }
-}
-
-const selectClassifyTarget = async () => {
-  if (!ensurePyReady()) return
-  const dir = await callApiRaw('system_pySelectDirDialog', state.targetDir || state.directory)
-  if (dir) {
-    state.targetDir = dir
-  }
-}
-
-const runClassify = async () => {
-  if (!ensurePyReady()) return
-  if (!state.directory) {
-    ElMessage.warning('请选择源目录')
-    return
-  }
-  loading.value = true
-  try {
-    const {
-      ok,
-      data: res,
-      message
-    } = await pyCall('file_auto_classify', {
-      directory: state.directory,
-      targetDir: state.targetDir,
-      mode: state.mode,
-      operation: state.operation,
-      recursive: state.recursive,
-      conflictPolicy: state.conflictPolicy
-    })
-    if (ok) {
-      state.summary = res.summary
-      state.result = res.operations || []
-      if (!res.dryRun) transactionId.value = res.transactionId || ''
-      state.categories = res.categories || []
-      if (res.outputDir) {
-        state.targetDir = res.outputDir
-      }
-      ElMessage.success(message || '分类完成')
-    } else {
-      ElMessage.error(message || '分类失败')
+if (state.conflictPolicy === 'overwrite') state.conflictPolicy = 'rename'
+if (Array.isArray(state.typeMap)) state.typeMap = JSON.stringify(state.typeMap)
+const options = () => ({
+  directory: state.directory,
+  targetDir: state.targetDir,
+  mode: state.mode,
+  ...(state.mode === 'type' && state.typeMap ? { typeMap: state.typeMap } : {}),
+  ...(state.mode === 'date' ? { dateFormat: state.dateFormat } : {}),
+  operation: state.operation,
+  keyword: state.keyword,
+  extensions: parseExtensions(state.extensions),
+  recursive: state.recursive,
+  conflictPolicy: state.conflictPolicy
+})
+const { busy, error, previewing, canExecute, needsPreview, selected, rows, result, recent, choose, execute, undo } = useFileBatch('file_auto_classify', state, options, {
+  undoMethod: 'file_classify_undo',
+  requireReview: () => state.operation === 'move',
+  confirmation: (count) =>
+    state.operation === 'move' && {
+      title: '确认移动分类',
+      message: '将已选的 ' + count + ' 份文件移入分类目录，原位置不再保留副本。',
+      action: '移动文件'
     }
-  } catch (error) {
-    ElMessage.error(error?.message || '分类失败')
-  } finally {
-    loading.value = false
-  }
-}
+})
 </script>
 
 <template>
-  <section class="panel">
+  <section class="panel classify-panel">
     <header>
-      <h4>按类型 / 大小 / 日期整理</h4>
-      <p>将目录中的文件批量复制/移动到分类子目录</p>
+      <h4>自动分类文件</h4>
+      <p>复制时保留原件。移动前请先预览，可以逐份取消勾选，处理后可以撤销。</p>
     </header>
-    <el-form :model="state" label-width="130px" class="form-gap">
-      <el-form-item label="源目录">
-        <div class="field-row">
-          <el-input v-model="state.directory" placeholder="选择待整理目录" readonly />
-          <el-button @click="selectClassifySource">选择</el-button>
-        </div>
-      </el-form-item>
+    <el-form :model="state" label-width="105px" :disabled="busy" @submit.prevent>
+      <BatchSource v-model:keyword="state.keyword" v-model:extensions="state.extensions" v-model:recursive="state.recursive" :directory="state.directory" @choose="choose('directory')" />
       <el-form-item label="目标目录">
         <div class="field-row">
-          <el-input v-model="state.targetDir" placeholder="留空则在源目录创建 _classified" readonly />
-          <el-button @click="selectClassifyTarget">选择</el-button>
+          <el-input v-model="state.targetDir" :title="state.targetDir" placeholder="留空则在源目录创建 _classified" readonly />
+          <el-button @click="choose('targetDir')">选择目录</el-button>
+          <el-button v-if="state.targetDir" text @click="state.targetDir = ''">恢复默认</el-button>
         </div>
       </el-form-item>
-      <el-form-item label="分类模式">
+      <el-form-item label="分类依据">
         <el-radio-group v-model="state.mode">
-          <el-radio-button label="type">按文件类型</el-radio-button>
-          <el-radio-button label="size">按大小区间</el-radio-button>
-          <el-radio-button label="date">按日期（年月）</el-radio-button>
+          <el-radio-button value="type">文件类型</el-radio-button>
+          <el-radio-button value="size">文件大小</el-radio-button>
+          <el-radio-button value="date">修改日期</el-radio-button>
+        </el-radio-group>
+        <small v-if="state.mode === 'type'">{{ state.typeMap ? '使用自定义分类，未匹配的文件按扩展名分组。' : '常用文件按图片、文档、音频等分类，其他类型按扩展名分组。' }}</small>
+        <small v-if="state.mode === 'size'">按小于 1 MB、1 至 10 MB、10 至 100 MB、100 MB 及以上分组，临界值计入较大一组。</small>
+      </el-form-item>
+      <el-form-item v-if="state.mode === 'type'" label="自定义分类">
+        <details class="type-rules" :open="!!state.typeMap">
+          <summary>{{ state.typeMap ? '查看或修改规则' : '按扩展名指定分类目录' }}</summary>
+          <el-input v-model="state.typeMap" type="textarea" :autosize="{ minRows: 2, maxRows: 8 }" :placeholder="'合同 = pdf,docx\n设计图 = psd,ai,svg'" aria-label="自定义分类规则" />
+          <small>每行一条，从上到下取第一条匹配的规则。留空使用默认分类。</small>
+          <el-button v-if="state.typeMap" text @click="state.typeMap = ''">恢复默认分类</el-button>
+        </details>
+      </el-form-item>
+      <el-form-item v-if="state.mode === 'date'" label="日期粒度">
+        <el-radio-group v-model="state.dateFormat">
+          <el-radio-button value="%Y">年</el-radio-button>
+          <el-radio-button value="%Y-%m">月</el-radio-button>
+          <el-radio-button value="%Y-%m-%d">日</el-radio-button>
         </el-radio-group>
       </el-form-item>
       <el-form-item label="操作方式">
         <el-radio-group v-model="state.operation">
-          <el-radio-button label="copy">复制</el-radio-button>
-          <el-radio-button label="move">移动</el-radio-button>
+          <el-radio-button value="copy">复制</el-radio-button>
+          <el-radio-button value="move">移动</el-radio-button>
         </el-radio-group>
-        <el-checkbox v-model="state.recursive" style="margin-left: 12px"> 包含子目录 </el-checkbox>
       </el-form-item>
-      <el-form-item label="冲突策略">
-        <el-select v-model="state.conflictPolicy" style="width: 200px">
-          <el-option label="重命名" value="rename" />
-          <el-option label="覆盖" value="overwrite" />
-        </el-select>
+      <el-form-item label="遇到同名">
+        <el-radio-group v-model="state.conflictPolicy">
+          <el-radio-button value="skip">跳过</el-radio-button>
+          <el-radio-button value="rename">保留两份，自动编号</el-radio-button>
+        </el-radio-group>
       </el-form-item>
       <el-form-item>
-        <el-button type="primary" :loading="loading" @click="runClassify">执行分类</el-button>
+        <el-button type="primary" plain :disabled="!state.directory" @click="execute(true)">{{ needsPreview ? '重新预览分类' : '预览分类' }}</el-button>
+        <el-button type="primary" :disabled="!state.directory || !canExecute" @click="execute(false)">{{ state.operation === 'move' ? '移动' : '复制' }}分类{{ previewing ? '（' + selected.size + '）' : '' }}</el-button>
+        <el-button v-if="recent" type="warning" plain @click="undo()">撤销上次分类</el-button>
+        <HistoryPicker kind="classify" :directory="state.directory" :disabled="busy" @choose="undo" />
+        <el-button v-if="!previewing && result?.operations?.length" text @click="openPath(result.outputDir)">打开目标目录</el-button>
       </el-form-item>
     </el-form>
-    <el-button v-if="transactionId" @click="undo">撤销本次分类</el-button>
-    <div v-if="state.summary" class="stats-panel">
-      <el-descriptions :column="3" border size="small">
-        <el-descriptions-item label="匹配文件">
-          {{ state.summary.matched }}
-        </el-descriptions-item>
-        <el-descriptions-item label="已处理">
-          {{ state.summary.processed }}
-        </el-descriptions-item>
-        <el-descriptions-item label="总大小">
-          {{ state.summary.totalSize }}
-        </el-descriptions-item>
-      </el-descriptions>
+    <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
+    <p v-if="needsPreview" class="scope-note">再次分类前请重新预览。上次有失败项时，只会预选仍可处理的失败文件。</p>
+    <div v-if="result?.categories?.length" class="categories">
+      <span>{{ previewing ? '全部可处理文件' : '已处理文件' }}</span>
+      <el-tag v-for="item in result.categories" :key="item.label" effect="plain" type="info">{{ item.label }} · {{ item.count }}</el-tag>
     </div>
-    <el-table v-if="state.categories.length" :data="state.categories" border size="small" style="margin-top: 16px">
-      <el-table-column prop="label" label="分类" />
-      <el-table-column prop="count" label="数量" width="140" />
-    </el-table>
-    <el-table v-if="state.result.length" :data="state.result.slice(0, 60)" border size="small" style="margin-top: 16px">
-      <el-table-column prop="category" label="分类" width="140" />
-      <el-table-column prop="from" label="源文件" show-overflow-tooltip />
-      <el-table-column prop="to" label="目标地址" show-overflow-tooltip />
-    </el-table>
+    <FileReview v-model:selected="selected" :rows="rows" :disabled="busy" :previewing="previewing" :skipped-links="result?.skippedLinks" :skipped-internal="result?.skippedInternal" target-label="分类去向" />
   </section>
 </template>
 
 <style scoped>
-.stats-panel {
-  margin-top: 18px;
+.classify-panel .field-row {
+  flex-wrap: wrap;
+  min-width: 0;
 }
-
-.form-gap {
-  margin-top: 12px;
+.scope-note {
+  color: var(--ppx-text-muted);
+  font-size: 13px;
+}
+.type-rules {
+  width: 100%;
+}
+.type-rules summary {
+  cursor: pointer;
+  color: var(--el-color-primary);
+}
+.type-rules small {
+  display: block;
+}
+.classify-panel .field-row .el-input {
+  flex: 1 1 170px;
+  min-width: 100px;
+}
+.classify-panel small,
+.categories {
+  width: 100%;
+  color: var(--ppx-text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+  margin-top: 6px;
+}
+.categories {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
 }
 </style>

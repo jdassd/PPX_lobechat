@@ -38,9 +38,9 @@ onMounted(async () => {
 <template>
   <ToolWorkspace v-model="activeTab" :tabs="TABS" accent="#d6447a">
     <el-alert v-if="environment && !environment.available" class="environment-alert" type="warning" :closable="false" show-icon :title="environment.message" description="请安装完整 FFmpeg 并将 ffmpeg、ffprobe 加入系统 PATH，完成后重启应用。" />
-    <CompressPanel v-show="activeTab === 'compress'" />
-    <CutPanel v-show="activeTab === 'cut'" />
-    <AudioPanel v-show="activeTab === 'audio'" />
+    <CompressPanel v-show="activeTab === 'compress'" :active="activeTab === 'compress'" />
+    <CutPanel v-show="activeTab === 'cut'" :active="activeTab === 'cut'" />
+    <AudioPanel v-show="activeTab === 'audio'" :active="activeTab === 'audio'" />
     <ConcatPanel v-show="activeTab === 'concat'" />
   </ToolWorkspace>
 </template>

@@ -1,122 +1,72 @@
 <script setup>
-import { useDraft } from '../../../utils/workspace'
-import { ref } from 'vue'
-import { ElMessage } from 'element-plus'
-import { callApi as pyCall, hasPyApi } from '@/utils/pyapi'
+import { computed } from 'vue'
 
-import PreviewPanel from '../../shared/PreviewPanel.vue'
-
-const loading = ref(false)
+import { useTextOperation } from '@/utils/textTransforms'
+import { useDraft } from '@/utils/workspace'
+import TextWorkspace from './TextWorkspace.vue'
 
 const state = useDraft('text/parts/JsonPanel/state', {
   operation: 'format',
   input: '',
   path: '',
-  output: ''
+  indent: 2,
+  sortKeys: false
 })
+const actions = { format: '美化', compress: '压缩', validate: '校验', query: '查询' }
+const { execute, loading, result, error } = useTextOperation('text_format_json', () => ({
+  operation: state.operation,
+  content: state.input,
+  path: state.path,
+  indent: state.indent,
+  sortKeys: state.sortKeys
+}))
 
-const ensurePyReady = () => {
-  if (!hasPyApi()) {
-    ElMessage.warning('该功能需在桌面客户端使用')
-    return false
-  }
-  return true
-}
-
-const runJson = async () => {
-  if (!ensurePyReady()) return
-  loading.value = true
-  try {
-    const {
-      ok,
-      data: res,
-      message
-    } = await pyCall('text_format_json', {
-      operation: state.operation,
-      content: state.input,
-      path: state.path
-    })
-    if (ok) {
-      state.output = typeof res.result === 'string' ? res.result : JSON.stringify(res.result, null, 2)
-      ElMessage.success(message || '处理完成')
-    } else {
-      ElMessage.error(message || '处理失败')
-    }
-  } catch (error) {
-    ElMessage.error(error?.message || '处理失败')
-  } finally {
-    loading.value = false
-  }
-}
+const output = computed(() => {
+  if (!result.value) return null
+  if (state.operation === 'validate') return 'JSON 格式校验通过'
+  return result.value.displayValue ?? result.value.result
+})
+const title = computed(() => {
+  if (!result.value) return '处理结果'
+  const { kind, count } = result.value
+  return (kind || '处理结果') + (Number.isInteger(count) ? ' · ' + count + ' 项' : '')
+})
 </script>
 
 <template>
   <section class="panel">
     <header>
-      <h4>JSON 格式化、压缩与查询</h4>
-      <p>支持 JSONPath 风格的 $ 节点查询</p>
+      <h4>JSON 格式化、校验与查询</h4>
+      <p>美化和压缩保留数值原文。遇到重复键会停止处理，避免后一个值覆盖前一个。</p>
     </header>
-    <el-form :model="state" label-width="120px" class="form-gap">
+    <el-form :model="state" label-width="88px">
       <el-form-item label="操作">
-        <el-select v-model="state.operation" style="width: 220px">
-          <el-option label="美化" value="format" />
-          <el-option label="压缩" value="compress" />
-          <el-option label="校验" value="validate" />
-          <el-option label="查询" value="query" />
-        </el-select>
+        <el-radio-group v-model="state.operation">
+          <el-radio-button v-for="(label, key) in actions" :key="key" :value="key">{{ label }}</el-radio-button>
+        </el-radio-group>
       </el-form-item>
-      <el-form-item v-if="state.operation === 'query'" label="路径">
-        <el-input v-model="state.path" placeholder="示例：$.items[0].name" clearable />
+      <el-form-item v-if="state.operation === 'query'" label="查询路径">
+        <el-input v-model="state.path" placeholder="$.items[0].name" clearable @keydown.enter.prevent="execute" />
+        <small>留空返回根节点。用 $.items[*].name 提取多项，用 $["a.b"] 读取含点的键。数组下标从 0 开始，可用 [-1] 取末项。</small>
+      </el-form-item>
+      <el-form-item v-else-if="state.operation !== 'validate'" label="格式">
+        <div class="field-row">
+          <el-select v-if="state.operation === 'format'" v-model="state.indent" style="width: 170px" aria-label="缩进空格数">
+            <el-option v-for="width in 9" :key="width" :value="width - 1" :label="width === 1 ? '仅换行' : '缩进 ' + (width - 1) + ' 个空格'" />
+          </el-select>
+          <el-checkbox v-model="state.sortKeys">按键名排序</el-checkbox>
+        </div>
       </el-form-item>
     </el-form>
-    <div class="text-grid">
-      <el-input v-model="state.input" type="textarea" :rows="10" placeholder="粘贴 JSON 字符串" />
-      <div class="text-grid-actions">
-        <el-button type="primary" :loading="loading" @click="runJson">执行</el-button>
-      </div>
-      <PreviewPanel title="输出" :content="state.output" />
-    </div>
+    <TextWorkspace v-model="state.input" placeholder="粘贴标准 JSON" :action="actions[state.operation]" :loading="loading" :error="error" :output="output" :output-title="title" :no-reuse="state.operation === 'validate'" @run="execute" />
   </section>
 </template>
 
 <style scoped>
-.text-grid {
-  margin-top: 16px;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 120px minmax(0, 1fr);
-  gap: 16px;
-}
-
-.text-grid-actions {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.form-gap {
-  margin-top: 12px;
-}
-
-@media (max-width: 1100px) {
-  .text-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    grid-template-areas: 'input output' 'action action';
-  }
-  .text-grid > :first-child {
-    grid-area: input;
-  }
-  .text-grid-actions {
-    grid-area: action;
-    padding: 2px 0;
-  }
-  .text-grid > :last-child {
-    grid-area: output;
-  }
-}
-@media (max-width: 520px) {
-  .text-grid {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-areas: 'input' 'action' 'output';
-  }
+small {
+  color: var(--ppx-text-muted);
+  margin-top: 6px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 </style>

@@ -1,106 +1,76 @@
-<template>
-  <section class="panel">
-    <header>
-      <h4>模拟扫描件效果</h4>
-      <p>自动添加纸纹、轻微倾斜和杂点，模拟真实扫描</p>
-    </header>
-    <el-form :model="form" label-width="110px">
-      <el-form-item label="源 PDF">
-        <div class="field-row">
-          <el-button @click="selectPdf">选择 PDF</el-button>
-          <span v-if="form.file" class="file-chip">{{ form.file.filename }}</span>
-          <el-tag v-else type="info" effect="plain">尚未选择</el-tag>
-        </div>
-      </el-form-item>
-      <el-form-item label="分辨率 (DPI)">
-        <el-input-number v-model="form.dpi" :min="120" :max="400" />
-      </el-form-item>
-      <el-form-item label="图片格式">
-        <el-select v-model="form.format" style="width: 160px">
-          <el-option label="JPG" value="jpg" />
-          <el-option label="PNG" value="png" />
-        </el-select>
-      </el-form-item>
-      <el-form-item label="纸张纹理">
-        <el-switch v-model="form.texture" />
-      </el-form-item>
-      <el-form-item label="轻微倾斜">
-        <el-switch v-model="form.tilt" />
-      </el-form-item>
-      <el-form-item label="噪点强度">
-        <el-slider v-model="form.noise" :min="0" :max="10" :step="0.5" show-input />
-      </el-form-item>
-      <el-form-item label="输出目录">
-        <div class="field-row">
-          <el-input v-model="form.outputDir" placeholder="留空则与源文件同级" readonly />
-          <el-button @click="selectDir">选择目录</el-button>
-        </div>
-      </el-form-item>
-      <el-form-item>
-        <el-button type="primary" :loading="shared.loading" @click="runScanEffect"> 生成扫描件 </el-button>
-      </el-form-item>
-    </el-form>
-    <div v-if="form.result.length" class="result-block">
-      <p class="result-title">输出图片</p>
-      <el-scrollbar max-height="160px">
-        <div class="result-list">
-          <el-tag v-for="file in form.result" :key="file" type="info" effect="plain" @click="openPath(file)">
-            {{ file }}
-          </el-tag>
-        </div>
-      </el-scrollbar>
-    </div>
-  </section>
-</template>
-
 <script setup>
-import { useDraft } from '../../../utils/workspace'
-import { inject } from 'vue'
-import { ElMessage } from 'element-plus'
-
-const { callApi, openPath, pickPdf, pickDir } = inject('pdfApi')
-const shared = inject('pdfShared')
+import { useDraft } from '@/utils/workspace'
+import { usePdfOperation } from './usePdfOperation'
+import PdfSource from './PdfSource.vue'
+import PdfDestination from './PdfDestination.vue'
+import PdfResults from './PdfResults.vue'
 
 const form = useDraft('pdf/parts/ScanPanel/form', {
   file: null,
+  password: '',
   outputDir: '',
+  outputName: '',
+  outputType: 'pdf',
   dpi: 200,
   format: 'jpg',
   tilt: true,
   texture: true,
-  noise: 6,
-  result: []
+  noise: 6
 })
-
-const selectPdf = async () => {
-  const result = await pickPdf()
-  if (!result.length) return
-  form.file = result[0]
-}
-
-const selectDir = async () => {
-  const dir = await pickDir(form.outputDir || '')
-  if (dir) {
-    form.outputDir = dir
-  }
-}
-
-const runScanEffect = async () => {
-  if (!form.file) {
-    ElMessage.warning('请选择 PDF 文件')
-    return
-  }
-  const res = await callApi('pdf_convert_to_scan', {
-    filePath: form.file.path,
+const { shared, result, error, run } = usePdfOperation(() => ({
+  method: 'pdf_convert_to_scan',
+  inputAssets: [form.file],
+  options: {
+    filePath: form.file?.path,
+    password: form.password,
     outputDir: form.outputDir,
+    outputName: form.outputType === 'pdf' ? form.outputName : '',
+    outputType: form.outputType,
     dpi: form.dpi,
     format: form.format,
     tilt: form.tilt,
     texture: form.texture,
     noise: form.noise
-  })
-  if (res) {
-    form.result = res.files || []
   }
-}
+}))
 </script>
+
+<template>
+  <section class="panel">
+    <header>
+      <h4>模拟扫描件效果</h4>
+      <p>将页面转成带有纸纹、倾斜和噪点的图像。副本不保留文字层和原加密设置。</p>
+    </header>
+    <el-form :model="form" label-width="110px">
+      <PdfSource :form="form" route="pdf/scan" />
+      <el-form-item label="导出方式">
+        <el-radio-group v-model="form.outputType">
+          <el-radio-button label="pdf">合成 PDF</el-radio-button>
+          <el-radio-button label="images">逐页图片</el-radio-button>
+        </el-radio-group>
+      </el-form-item>
+      <el-form-item label="分辨率 (DPI)">
+        <el-input-number v-model="form.dpi" :min="120" :max="400" :precision="0" />
+      </el-form-item>
+      <el-form-item label="图片格式">
+        <el-radio-group v-model="form.format">
+          <el-radio-button label="jpg">JPG</el-radio-button>
+          <el-radio-button label="png">PNG</el-radio-button>
+        </el-radio-group>
+      </el-form-item>
+      <el-form-item label="纸张效果">
+        <el-checkbox v-model="form.texture">纸张纹理</el-checkbox>
+        <el-checkbox v-model="form.tilt">轻微倾斜</el-checkbox>
+      </el-form-item>
+      <el-form-item label="噪点强度">
+        <el-slider v-model="form.noise" :min="0" :max="10" :step="0.5" show-input />
+      </el-form-item>
+      <PdfDestination :form="form" :name-label="form.outputType === 'pdf' ? '输出文件名' : ''" :directory-hint="form.outputType === 'pdf' ? '留空使用源文件所在目录' : '留空在原位置新建扫描件目录'" />
+      <el-form-item>
+        <el-button type="primary" :loading="shared.loading" :disabled="!form.file || !form.dpi" @click="run">生成扫描件</el-button>
+      </el-form-item>
+    </el-form>
+    <el-alert v-if="error" type="error" :title="error" :closable="false" />
+    <PdfResults :result="result" />
+  </section>
+</template>

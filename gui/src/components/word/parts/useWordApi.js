@@ -6,6 +6,7 @@
  */
 
 import { ElMessage } from 'element-plus'
+import { ref, watch } from 'vue'
 import { callApi as pyCall, callTaskApi, callApiRaw, hasPyApi, selectInputFiles } from '@/utils/pyapi'
 
 /**
@@ -13,6 +14,7 @@ import { callApi as pyCall, callTaskApi, callApiRaw, hasPyApi, selectInputFiles 
  * @param {{ loading: boolean, logs: Array }} shared 壳层创建的共享响应式对象
  */
 export function useWordApi(shared) {
+  let pending = 0
   const ensurePyReady = () => {
     if (!hasPyApi()) {
       ElMessage.warning('该功能需在桌面客户端中使用')
@@ -41,6 +43,7 @@ export function useWordApi(shared) {
       ElMessage.error('当前客户端版本缺少 Word 能力')
       return null
     }
+    pending += 1
     shared.loading = true
     try {
       const result = await (inputAssets === null ? pyCall(method, payload) : callTaskApi(method, payload, inputAssets))
@@ -59,7 +62,8 @@ export function useWordApi(shared) {
       pushLog('danger', error.message || '执行失败', method)
       return null
     } finally {
-      shared.loading = false
+      pending -= 1
+      shared.loading = pending > 0
     }
   }
 
@@ -97,4 +101,40 @@ export function useWordApi(shared) {
     pickDocx,
     pickDir
   }
+}
+
+export function useWordPlan(method, payload, clearResult) {
+  const plan = ref(null)
+  const checking = ref(false)
+  const error = ref('')
+  let revision = 0
+  watch(
+    payload,
+    () => {
+      revision += 1
+      plan.value = null
+      error.value = ''
+      clearResult()
+    },
+    { flush: 'sync' }
+  )
+
+  const previewPlan = async () => {
+    const current = revision
+    clearResult()
+    checking.value = true
+    plan.value = null
+    error.value = ''
+    try {
+      const result = await callApiRaw(method, payload.value)
+      if (current !== revision) return
+      if (result?.code !== 0) throw new Error(result?.msg || '预览失败')
+      plan.value = result
+    } catch (cause) {
+      if (current === revision) error.value = cause.message || '预览失败'
+    } finally {
+      checking.value = false
+    }
+  }
+  return { plan, checking, error, previewPlan }
 }

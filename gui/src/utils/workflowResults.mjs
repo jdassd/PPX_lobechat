@@ -23,8 +23,9 @@ export const resultFieldsForStep = (step, descriptor) => {
   const args = { ...Object.fromEntries((descriptor.fields || []).map((field) => [field.name, field.default])), ...supplied }
   const fields = new Map()
   for (const field of descriptor.resultFields || []) {
-    const value = field.when && args[field.when.field]
+    let value = field.when && args[field.when.field]
     const uncertain = typeof value === 'string' && value.includes('{{')
+    if (!uncertain && typeof value === 'string' && descriptor.fields?.some((entry) => entry.name === field.when?.field && entry.ignoreCase)) value = value.toLowerCase()
     if (field.when && !uncertain && !field.when.values.includes(value)) continue
     const prior = fields.get(field.path)
     fields.set(field.path, prior && prior.type !== field.type ? { ...field, type: 'any', description: '类型由前一步运行参数决定，执行后核对' } : { ...field })
@@ -53,7 +54,7 @@ export const referenceOptions = (previous, target) =>
 export const readResultPath = (result, path) => {
   let value = result
   for (const part of String(path).split('.')) {
-    if (value === null || typeof value !== 'object' || !Object.hasOwn(value, part)) return { found: false }
+    if (value === null || typeof value !== 'object' || !Object.prototype.hasOwnProperty.call(value, part)) return { found: false }
     value = value[part]
   }
   return value === undefined ? { found: false } : { found: true, value }

@@ -1,11 +1,15 @@
 <script setup>
-import { mergeFileQueue, useDraft } from '../../../utils/workspace'
-import { computed, ref } from 'vue'
+import { handoffAssets, mergeFileQueue, registerDraftGuard, useDraft } from '../../../utils/workspace'
+import { IMAGE_EXTENSIONS, PDF_IMAGE_EXTENSIONS, PRINTABLE_IMAGE_EXTENSIONS, planResultHandoff } from '../../../utils/resultRouting.mjs'
+import { computed, onBeforeUnmount, ref, toRef } from 'vue'
 import { FolderOpened, Loading, Plus } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 
 import { callTaskApi, callApiRaw, hasPyApi, selectInputFiles } from '@/utils/pyapi'
-import ConversionFileQueue from './ConversionFileQueue.vue'
+import FileSelector from '@/components/shared/FileSelector.vue'
+import ResultActions from '@/components/shared/ResultActions.vue'
+import { conversionOutputs } from './formats'
+import PaperPreview from './PaperPreview.vue'
 
 const props = defineProps({
   engine: { type: Object, required: true },
@@ -13,56 +17,103 @@ const props = defineProps({
 })
 const emit = defineEmits(['open-engine'])
 
-const IMAGE_FILTER = ['图片文件 (*.jpg;*.jpeg;*.png;*.webp;*.gif;*.avif;*.tif;*.tiff;*.bmp;*.heic;*.heif;*.ico;*.tga;*.cr2;*.cr3;*.nef;*.arw;*.dng)', '全部文件 (*.*)']
+const IMAGE_FILTER = ['图片文件 (' + PRINTABLE_IMAGE_EXTENSIONS.map((value) => '*.' + value).join(';') + ')', '全部文件 (*.*)']
 const PDF_FILTER = ['PDF 文件 (*.pdf)']
-const IMAGE_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'tif', 'tiff', 'bmp', 'heic', 'heif', 'ico', 'tga', 'cr2', 'cr3', 'crw', 'nef', 'arw', 'dng', 'raf', 'rw2', 'orf', 'pef', 'srw', '3fr', 'erf', 'fff', 'iiq', 'kdc', 'mef', 'mrw', 'x3f'])
 
-const files = ref([])
 const results = ref([])
 const loading = ref(false)
-const form = useDraft('conversion/parts/PdfBatchPanel/form', { outputDir: '', outputName: '' })
-
+const preview = ref(null)
+const resultSummary = ref('')
 const isMerge = computed(() => props.mode === 'pdf')
-const title = computed(() => (isMerge.value ? '把多份 PDF，收进一个文件。' : '按你的顺序，把图片装订成 PDF。'))
-const description = computed(() => (isMerge.value ? '队列顺序就是最终文档顺序；原文件不会被修改。' : '支持常见图片、HEIC 与相机 RAW；队列顺序就是 PDF 页序。'))
+const feature = isMerge.value ? 'merge-pdf' : 'images-pdf'
+const route = 'conversion/' + feature
+const form = useDraft(
+  'conversion/parts/PdfBatchPanel/' + feature,
+  {
+    files: [],
+    outputDir: '',
+    outputName: '',
+    ...(isMerge.value
+      ? {}
+      : {
+          layout: 'auto',
+          pageSize: 'a4',
+          paperQuality: 'standard',
+          orientation: 'auto',
+          perPage: 1,
+          marginMm: 8,
+          gapMm: 4,
+          customWidth: 2480,
+          customHeight: 3508
+        })
+  },
+  'conversion/parts/PdfBatchPanel/form'
+)
+const releaseGuard = registerDraftGuard(form, () => (loading.value ? '正在生成 PDF，请等本批次结束后再更改配置' : ''))
+onBeforeUnmount(releaseGuard)
+const files = toRef(form, 'files')
+const title = isMerge.value ? '整份 PDF 合并' : '图片合成 PDF'
+const description = isMerge.value ? '依次合并所有页面，保留原文件。需要选页或输入打开密码时，可将队列带到 PDF 工具。' : '按顺序一图一页，或在统一纸张上排版多张图片。'
 const minimum = computed(() => (isMerge.value ? 2 : 1))
-const canRun = computed(() => props.engine.available && files.value.length >= minimum.value && !loading.value)
-
+const paperSizes = { a4: 'A4', a5: 'A5', a3: 'A3', letter: 'Letter', square: '正方形', slide_16_9: '宽屏 16∶9', custom: '自定义' }
 const filePath = (file) => file?.path || String(file || '')
-const extensionOf = (file) => {
-  const match = filePath(file)
-    .toLowerCase()
-    .match(/\.([^.]+)$/)
-  return match?.[1] || ''
+const pathList = computed(() => files.value.map(filePath))
+const extensions = computed(() => [...new Set(pathList.value.map((path) => path.split('.').pop().toLowerCase()))])
+const incompatiblePaper = computed(() => extensions.value.filter((ext) => !IMAGE_EXTENSIONS.includes(ext)))
+const incompatibleOriginal = computed(() => extensions.value.filter((ext) => !PDF_IMAGE_EXTENSIONS.includes(ext)))
+const layoutMode = computed({
+  get() {
+    if (form.layout === 'paper' || form.layout === 'original') return form.layout
+    if (incompatiblePaper.value.length) return 'original'
+    return incompatibleOriginal.value.length || (!props.engine.loading && !props.engine.available) ? 'paper' : 'original'
+  },
+  set(value) {
+    form.layout = value
+  }
+})
+const paper = computed(() => !isMerge.value && layoutMode.value === 'paper')
+const unavailableTypes = computed(() => (isMerge.value ? [] : paper.value ? incompatiblePaper.value : incompatibleOriginal.value))
+const ready = computed(() => props.engine.available || paper.value)
+const canRun = computed(() => ready.value && !unavailableTypes.value.length && files.value.length >= minimum.value && !loading.value && !preview.value?.busy)
+const layoutOptions = computed(() =>
+  paper.value
+    ? {
+        pageSize: form.pageSize,
+        paperQuality: form.paperQuality,
+        orientation: form.orientation,
+        perPage: form.perPage,
+        marginMm: form.marginMm ?? 8,
+        gapMm: form.gapMm ?? 4,
+        ...(form.pageSize === 'custom' ? { customWidth: form.customWidth || 2480, customHeight: form.customHeight || 3508 } : {})
+      }
+    : {}
+)
+const previewOptions = computed(() => ({ files: pathList.value, ...layoutOptions.value }))
+const resultDir = ref('')
+const warnings = ref([])
+const pageCount = computed(() => Math.ceil(files.value.length / (paper.value ? form.perPage : 1)))
+const replaceQueue = (items) => {
+  if (loading.value) return
+  files.value = items
+  results.value = []
+  warnings.value = []
 }
-const accepts = (file) => (isMerge.value ? extensionOf(file) === 'pdf' : IMAGE_EXTENSIONS.has(extensionOf(file)))
 
 const selectFiles = async () => {
-  if (!hasPyApi()) {
-    ElMessage.warning('该功能需在 PPX 桌面客户端中使用')
-    return
+  if (loading.value) return
+  try {
+    const picked = await selectInputFiles(route, isMerge.value ? PDF_FILTER : IMAGE_FILTER)
+    if (!picked?.length) return
+    const plan = planResultHandoff(picked, route)
+    const next = mergeFileQueue(files.value, plan.assets)
+    const added = next.length - files.value.length
+    const updated = files.value.reduce((sum, file, index) => sum + Number(next[index] !== file), 0)
+    if (next !== files.value) replaceQueue(next)
+    const skipped = picked.length - added - updated
+    if (updated || skipped) ElMessage.info(['新增 ' + added + ' 个文件', updated && '更新 ' + updated + ' 个文件的来源', skipped && '跳过 ' + skipped + ' 个重复或格式不符的文件'].filter(Boolean).join('，'))
+  } catch (error) {
+    ElMessage.error(error.message || '选择文件失败')
   }
-  const picked = await selectInputFiles(isMerge.value ? 'conversion/merge-pdf' : 'conversion/images-pdf', isMerge.value ? PDF_FILTER : IMAGE_FILTER)
-  if (!picked?.length) return
-  const rejected = picked.filter((item) => !accepts(item))
-  if (rejected.length) {
-    ElMessage.warning(isMerge.value ? '已忽略非 PDF 文件' : '已忽略不支持的图片文件')
-  }
-  files.value = mergeFileQueue(files.value, picked.filter(accepts))
-  results.value = []
-}
-
-const removeFile = (index) => {
-  files.value.splice(index, 1)
-  results.value = []
-}
-
-const moveFile = (index, offset) => {
-  const target = index + offset
-  if (target < 0 || target >= files.value.length) return
-  const copy = [...files.value]
-  ;[copy[index], copy[target]] = [copy[target], copy[index]]
-  files.value = copy
 }
 
 const selectOutputDir = async () => {
@@ -80,32 +131,36 @@ const openFile = (path) => {
 }
 
 const openPdfMergeWorkbench = () => {
+  if (files.value.length && handoffAssets(files.value, 'pdf/merge', '', { allowPartialInput: true })) return
   window.dispatchEvent(new CustomEvent('ppx-navigate', { detail: { tool: 'pdf', feature: 'merge' } }))
 }
 
 const run = async () => {
   if (!canRun.value) {
-    ElMessage.warning(!props.engine.available ? '请先连接转换引擎' : `请至少添加 ${minimum.value} 个文件`)
+    ElMessage.warning(!ready.value ? '请先连接转换引擎' : `请至少添加 ${minimum.value} 个文件`)
     return
   }
   loading.value = true
   results.value = []
+  warnings.value = []
   try {
-    const method = isMerge.value ? 'format_center_merge_pdfs' : 'format_center_images_to_pdf'
-    const { ok, data, message } = await callTaskApi(
-      method,
-      {
-        files: files.value.map(filePath),
-        outputDir: form.outputDir,
-        outputName: form.outputName
-      },
-      files.value
-    )
-    if (!ok) throw new Error(message || '生成 PDF 失败')
+    const method = isMerge.value ? 'format_center_merge_pdfs' : paper.value ? 'image_to_pdf' : 'format_center_images_to_pdf'
+    const request = { ...previewOptions.value, outputDir: form.outputDir, outputName: form.outputName }
+    if (paper.value) {
+      const checked = preview.value?.fingerprints() || {}
+      if (Object.keys(checked).length) request.imagePageFingerprints = checked
+    }
+    const { ok, data, message } = await callTaskApi(method, request, files.value)
     const payload = data && typeof data === 'object' ? data : {}
-    const rawOutputs = Array.isArray(payload.outputs) ? payload.outputs : Array.isArray(payload.files) ? payload.files : []
-    results.value = rawOutputs.map((item) => (typeof item === 'string' ? { path: item, fileName: item.split(/[\\/]/).pop() } : item)).filter((item) => item?.path)
-    form.outputDir = payload.outputDir || form.outputDir
+    results.value = conversionOutputs(ok ? payload : { outputAssets: payload.outputAssets, taskId: payload.taskId })
+    resultDir.value = payload.outputDir || form.outputDir
+    resultSummary.value = ok && payload.paperQuality ? `共 ${payload.pages} 页 · ${payload.paperQuality === 'graphics' ? 'PNG' : 'JPEG'} 最高 ${payload.imageDpi} DPI` + (payload.checkedPages ? ` · 已核对 ${payload.checkedPages} 页源图` : '') : ''
+    warnings.value = Array.isArray(payload.warnings) ? payload.warnings : []
+    if (!ok) {
+      if (results.value.length) ElMessage.warning((message || '生成 PDF 已停止') + '。已生成的文件已保留，请核对结果。')
+      else ElMessage.error(message || '生成 PDF 失败')
+      return
+    }
     ElMessage.success(message || 'PDF 已生成')
   } catch (error) {
     ElMessage.error(error?.message || '生成 PDF 失败')
@@ -119,17 +174,17 @@ const run = async () => {
   <section class="pdf-page">
     <header class="page-intro">
       <div>
-        <span class="eyebrow">{{ isMerge ? 'PDF COLLECTION' : 'IMAGE BINDING' }}</span>
+        <span class="eyebrow">转换中心</span>
         <h2>{{ title }}</h2>
         <p>{{ description }}</p>
       </div>
       <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-        <el-button v-if="isMerge" size="small" plain @click="openPdfMergeWorkbench">带密码 / 指定页码合并 →</el-button>
-        <el-tag :type="engine.available ? 'success' : 'warning'" effect="plain">{{ engine.available ? '本地处理' : '引擎未连接' }}</el-tag>
+        <el-button v-if="isMerge" :disabled="loading" size="small" plain @click="openPdfMergeWorkbench">{{ files.length ? '带入队列并指定页码或密码' : '指定页码或密码' }} →</el-button>
+        <el-tag :type="ready ? 'success' : 'warning'" effect="plain">{{ paper ? '内置排版' : engine.loading ? '正在检查引擎' : ready ? '本地处理' : '引擎未连接' }}</el-tag>
       </div>
     </header>
 
-    <el-alert v-if="!engine.loading && !engine.available" class="engine-alert" type="warning" :closable="false" show-icon>
+    <el-alert v-if="!engine.loading && !ready" class="engine-alert" type="warning" :closable="false" show-icon>
       <template #title>{{ engine.detail }}</template>
       <el-button text type="primary" size="small" @click="emit('open-engine')">查看连接方式</el-button>
     </el-alert>
@@ -141,40 +196,107 @@ const run = async () => {
             <span>01</span>
             <div>
               <b>{{ isMerge ? 'PDF 队列' : '图片页序' }}</b
-              ><small>使用上下箭头调整最终顺序</small>
+              ><small>可拖动排序，或按文件名和序号排列</small>
             </div>
           </div>
           <el-button type="primary" :disabled="loading" @click="selectFiles"
             ><el-icon><Plus /></el-icon>添加{{ isMerge ? ' PDF' : '图片' }}</el-button
           >
         </div>
-        <div v-if="!files.length" class="empty-source" role="button" tabindex="0" @click="selectFiles" @keydown.enter="selectFiles">
-          <span
-            ><el-icon :size="22"><Plus /></el-icon
-          ></span>
-          <b>{{ isMerge ? '选择两份或更多 PDF' : '选择一张或更多图片' }}</b>
-          <p>添加后可在转换前重新排序</p>
+        <FileSelector hide-picker :incoming-route="route" :files="files" :disabled="loading" @update:files="replaceQueue">
+          <template #empty>
+            <button type="button" class="empty-source" :disabled="loading" @click="selectFiles">
+              <span
+                ><el-icon :size="22"><Plus /></el-icon
+              ></span>
+              <b>{{ isMerge ? '选择或拖入两份及以上 PDF' : '选择或拖入一张及以上图片' }}</b>
+            </button>
+          </template>
+        </FileSelector>
+      </section>
+
+      <section v-if="!isMerge" class="output-section">
+        <div class="section-head layout-head">
+          <div>
+            <span>02</span>
+            <div>
+              <b>页面排版</b><small>{{ paper ? '按比例居中，白底输出。动图只取首帧。' : '使用 FlyingMouse Format，支持 HEIC 和部分相机 RAW 文件。' }}</small>
+            </div>
+          </div>
+          <el-radio-group v-model="layoutMode" :disabled="loading" aria-label="图片装订方式">
+            <el-radio-button label="original" value="original">一图一页</el-radio-button>
+            <el-radio-button label="paper" value="paper">按纸张排版</el-radio-button>
+          </el-radio-group>
         </div>
-        <ConversionFileQueue v-else :files="files" sortable :busy="loading" @remove="removeFile" @move="moveFile" />
+        <el-alert v-if="unavailableTypes.length" type="warning" :closable="false" class="engine-alert" :title="'当前排版方式不支持 ' + unavailableTypes.join('、').toUpperCase() + '，请切换排版方式或先转换格式。'" />
+        <template v-if="paper">
+          <div class="option-grid paper-grid">
+            <label
+              ><span>纸张规格</span>
+              <el-select v-model="form.pageSize" :disabled="loading">
+                <el-option v-for="(label, key) in paperSizes" :key="key" :label="label" :value="key" />
+              </el-select>
+            </label>
+            <label
+              ><span>页面方向</span>
+              <el-select v-model="form.orientation" :disabled="loading"> <el-option label="按纸张" value="auto" /><el-option label="纵向" value="portrait" /><el-option label="横向" value="landscape" /> </el-select>
+            </label>
+            <label
+              ><span>每页张数</span>
+              <el-select v-model="form.perPage" :disabled="loading">
+                <el-option v-for="value in [1, 2, 4, 6, 9]" :key="value" :label="value + ' 张'" :value="value" />
+              </el-select>
+            </label>
+            <label
+              ><span>页边距（毫米）</span>
+              <el-input-number v-model="form.marginMm" :disabled="loading" :min="0" :max="2540" :precision="1" controls-position="right" placeholder="8" />
+            </label>
+            <label
+              ><span>图片间距（毫米）</span>
+              <el-input-number v-model="form.gapMm" :disabled="loading || form.perPage === 1" :min="0" :max="2540" :precision="1" controls-position="right" placeholder="4" />
+            </label>
+            <label>
+              <span>图片质量</span>
+              <el-select v-model="form.paperQuality" :disabled="loading" aria-label="图片排版质量">
+                <el-option label="标准照片" value="standard" />
+                <el-option label="较小体积" value="small" />
+                <el-option label="清晰图文" value="graphics" />
+              </el-select>
+            </label>
+            <template v-if="form.pageSize === 'custom'">
+              <label
+                ><span>纸张宽度（像素）</span>
+                <el-input-number v-model="form.customWidth" :disabled="loading" :min="300" :max="30000" :precision="0" controls-position="right" placeholder="2480" />
+              </label>
+              <label
+                ><span>纸张高度（像素）</span>
+                <el-input-number v-model="form.customHeight" :disabled="loading" :min="300" :max="30000" :precision="0" controls-position="right" placeholder="3508" />
+              </label>
+              <small>按 300 DPI 换算纸张尺寸</small>
+            </template>
+            <small class="quality-tip">{{ form.paperQuality === 'graphics' ? '适合截图和线条。按版面缩放至最高 300 DPI，白底合成后使用 PNG 无损编码，文件可能较大。' : form.paperQuality === 'small' ? '适合发送。图片最高 150 DPI，JPEG 质量 80。' : '适合照片。图片最高 300 DPI，JPEG 质量 95。' }}</small>
+          </div>
+          <PaperPreview ref="preview" :options="previewOptions" :disabled="!canRun" />
+        </template>
       </section>
 
       <section class="output-section">
         <div class="section-head">
           <div>
-            <span>02</span>
-            <div><b>命名与保存</b><small>留空名称时，由引擎根据第一项自动命名</small></div>
+            <span>{{ isMerge ? '02' : '03' }}</span>
+            <div><b>命名与保存</b><small>留空时自动命名，同名文件会保留</small></div>
           </div>
         </div>
         <div class="option-grid">
           <label>
             <span>输出文件名</span>
-            <el-input v-model="form.outputName" placeholder="例如：资料汇总.pdf" />
+            <el-input v-model="form.outputName" :disabled="loading" clearable placeholder="例如：资料汇总.pdf" />
           </label>
           <label>
             <span>输出目录</span>
             <div class="path-field">
-              <el-input v-model="form.outputDir" readonly placeholder="默认保存到 下载/PPX转换结果" />
-              <el-button @click="selectOutputDir"
+              <el-input v-model="form.outputDir" :disabled="loading" clearable :placeholder="paper ? '默认保存到首图所在目录下的 image_pdf' : '默认保存到 下载/PPX转换结果'" />
+              <el-button :disabled="loading" @click="selectOutputDir"
                 ><el-icon><FolderOpened /></el-icon>选择</el-button
               >
             </div>
@@ -184,7 +306,8 @@ const run = async () => {
 
       <footer class="run-row">
         <div>
-          <b>{{ files.length }} 个文件</b><small>{{ files.length >= minimum ? '顺序确认后即可开始' : `还需至少 ${minimum - files.length} 个文件` }}</small>
+          <b>{{ files.length }} 个文件{{ !isMerge && files.length ? ' · 预计 ' + pageCount + ' 页' : '' }}</b
+          ><small>{{ files.length >= minimum ? '顺序确认后即可开始' : `还需至少 ${minimum - files.length} 个文件` }}</small>
         </div>
         <el-button type="primary" size="large" :loading="loading" :disabled="!canRun" @click="run">{{ isMerge ? '合并 PDF' : '生成 PDF' }}</el-button>
       </footer>
@@ -196,11 +319,17 @@ const run = async () => {
       <section v-if="results.length" class="result-section">
         <div class="section-head">
           <div>
-            <span>03</span>
-            <div><b>已生成</b><small>输出文件已同步到任务中心</small></div>
+            <span>{{ isMerge ? '03' : '04' }}</span>
+            <div>
+              <b>已生成</b><small>{{ resultSummary || '输出文件已同步到任务中心' }}</small>
+            </div>
           </div>
-          <el-button v-if="form.outputDir" text type="primary" @click="reveal(form.outputDir)">打开输出目录</el-button>
+          <div>
+            <ResultActions v-if="results.length" :assets="results" />
+            <el-button v-if="resultDir" text type="primary" @click="reveal(resultDir)">打开输出目录</el-button>
+          </div>
         </div>
+        <el-alert v-for="warning in warnings" :key="warning" :title="warning" type="warning" :closable="false" />
         <article v-for="item in results" :key="item.path" class="result-row">
           <div>
             <b>{{ item.fileName || item.path?.split(/[\\/]/).pop() }}</b
@@ -304,20 +433,18 @@ const run = async () => {
   font-size: 10.5px;
 }
 .empty-source {
-  min-height: 170px;
+  width: 100%;
   display: flex;
   flex-direction: column;
+  padding: 16px;
   align-items: center;
-  justify-content: center;
-  border: 1px dashed var(--ppx-glass-border-hover);
-  border-radius: var(--ppx-radius-md);
-  background: var(--ppx-bg-base);
+  border: none;
+  background: transparent;
   cursor: pointer;
 }
 .empty-source:hover,
 .empty-source:focus-visible {
-  border-color: var(--accent);
-  outline: none;
+  background: var(--ppx-bg-inset);
 }
 .empty-source > span {
   width: 44px;
@@ -332,11 +459,6 @@ const run = async () => {
 .empty-source b {
   color: var(--ppx-text-primary);
   font-size: 13.5px;
-}
-.empty-source p {
-  margin: 5px 0 0;
-  color: var(--ppx-text-muted);
-  font-size: 11.5px;
 }
 .option-grid {
   display: grid;
@@ -353,6 +475,26 @@ const run = async () => {
   color: var(--ppx-text-secondary);
   font-size: 11.5px;
   font-weight: 650;
+}
+.layout-head {
+  flex-wrap: wrap;
+}
+.paper-grid {
+  grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+  margin-bottom: 16px;
+  align-items: end;
+}
+.paper-grid .el-input-number,
+.paper-grid .el-select {
+  width: 100%;
+}
+.paper-grid small {
+  color: var(--ppx-text-muted);
+}
+.quality-tip {
+  grid-column: 1 / -1;
+  font-size: 12px;
+  line-height: 1.6;
 }
 .path-field {
   display: flex;
@@ -416,7 +558,7 @@ const run = async () => {
     align-items: stretch;
     flex-direction: column;
   }
-  .option-grid {
+  .option-grid:not(.paper-grid) {
     grid-template-columns: 1fr;
   }
   .result-row {

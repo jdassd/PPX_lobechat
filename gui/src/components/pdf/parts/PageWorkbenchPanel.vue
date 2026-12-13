@@ -1,345 +1,296 @@
 <script setup>
-import { useDraft } from '../../../utils/workspace'
-import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { computed, ref, watch } from 'vue'
+import { useDraft } from '@/utils/workspace'
+import { usePdfOperation, usePdfPath } from './usePdfOperation'
+import { usePdfPages } from './usePdfPages'
+import SourceConversion from '@/components/shared/SourceConversion.vue'
+import PdfResults from './PdfResults.vue'
 
-const { callApi, pickPdf, pickDir, openPath } = inject('pdfApi')
-const shared = inject('pdfShared')
-
-const form = useDraft('pdf/parts/PageWorkbenchPanel/form', { filePath: '', password: '', outputDir: '', outputName: '', addPageNumbers: false, pageNumberStart: 1, pageNumberPosition: 'bottom-center' })
-const pages = ref([])
-const output = ref('')
-const loadingPreview = ref(false)
-const pageIndex = ref(1)
-const pageSize = 24
-const sourceSignature = ref('')
-const sourceCount = ref(0)
-const thumbnails = ref({})
-const selected = ref([])
-const pageRange = ref('')
-const moveTarget = ref(1)
-const undoStack = ref([])
-const redoStack = ref([])
-const dragPage = ref(null)
-const visiblePages = computed(() => pages.value.slice((pageIndex.value - 1) * pageSize, pageIndex.value * pageSize))
-let previewRequest = 0
-const remember = () => {
-  undoStack.value.push(pages.value.map((page) => ({ ...page })))
-  undoStack.value = undoStack.value.slice(-100)
-  redoStack.value = []
-}
-const undo = () => {
-  if (undoStack.value.length) {
-    redoStack.value.push(pages.value)
-    pages.value = undoStack.value.pop()
-  }
-}
-const redo = () => {
-  if (redoStack.value.length) {
-    undoStack.value.push(pages.value)
-    pages.value = redoStack.value.pop()
-  }
-}
-const loadVisible = async () => {
-  const request = ++previewRequest
-  const missing = visiblePages.value.filter((page) => !thumbnails.value[page.originalPage]).map((page) => page.originalPage)
-  if (!missing.length || !form.filePath) return
-  loadingPreview.value = true
-  try {
-    const result = await callApi('pdf_page_preview', { filePath: form.filePath, password: form.password, pageNumbers: missing, limit: pageSize, width: 160 })
-    if (request !== previewRequest || !result) return
-    if (result.sourceSignature !== sourceSignature.value) return ElMessage.error('源文件已变化，请重新载入后再编辑')
-    const entries = Object.entries(thumbnails.value)
-    thumbnails.value = Object.fromEntries(entries.slice(-pageSize * 3))
-    for (const page of result.pages || []) thumbnails.value[page.page] = page.preview
-  } finally {
-    if (request === previewRequest) loadingPreview.value = false
-  }
-}
-watch(() => visiblePages.value.map((page) => page.originalPage).join(','), loadVisible)
-
-const choosePdf = async () => {
-  const selected = await pickPdf()
-  if (!selected.length) return
-  form.filePath = selected[0].path
-  form.outputDir = selected[0].dir
-  form.outputName = `${selected[0].filename.replace(/\.pdf$/i, '')}_pages.pdf`
-  await loadPages()
-}
-
-const acceptLaunchFiles = async (event) => {
-  const files = event?.detail?.files || window.__PPX_OPEN_FILES__ || []
-  const pdf = files.find((path) => String(path).toLowerCase().endsWith('.pdf'))
-  if (!pdf || form.filePath === pdf) return
-  form.filePath = pdf
-  const slash = Math.max(pdf.lastIndexOf('/'), pdf.lastIndexOf('\\'))
-  form.outputDir = slash >= 0 ? pdf.slice(0, slash) : ''
-  form.outputName = `${pdf.slice(slash + 1).replace(/\.pdf$/i, '')}_pages.pdf`
-  await loadPages()
-}
-
-const loadPages = async () => {
-  if (!form.filePath) return ElMessage.warning('请先选择 PDF')
-  loadingPreview.value = true
-  try {
-    ++previewRequest
-    const result = await callApi('pdf_page_preview', { filePath: form.filePath, password: form.password, limit: pageSize, width: 160 })
-    if (result) {
-      sourceSignature.value = result.sourceSignature
-      sourceCount.value = result.pageCount
-      thumbnails.value = Object.fromEntries((result.pages || []).map((page) => [page.page, page.preview]))
-      pages.value = Array.from({ length: result.pageCount }, (_, index) => ({ originalPage: index + 1, rotateBy: 0 }))
-      pageIndex.value = 1
-      selected.value = []
-      undoStack.value = []
-      redoStack.value = []
-    }
-  } finally {
-    loadingPreview.value = false
-  }
-}
-
-const move = (index, offset) => {
-  const target = index + offset
-  if (target < 0 || target >= pages.value.length) return
-  remember()
-  const [page] = pages.value.splice(index, 1)
-  pages.value.splice(target, 0, page)
-}
-
-const rotate = (page) => {
-  remember()
-  page.rotateBy = (page.rotateBy + 90) % 360
-}
-
-const restoreOrder = () => {
-  remember()
-  pages.value = Array.from({ length: sourceCount.value }, (_, index) => ({ originalPage: index + 1, rotateBy: 0 }))
-}
-
-const selectRange = () => {
-  const numbers = new Set()
-  for (const part of pageRange.value.split(/[,，\s]+/).filter(Boolean)) {
-    const match = /^(\d+)(?:-(\d+))?$/.exec(part)
-    if (!match) return ElMessage.warning('使用原页码，例如 1-8,12,20-30')
-    const start = Number(match[1])
-    const end = Number(match[2] || start)
-    if (start < 1 || end > sourceCount.value || end < start) return ElMessage.warning('页码范围无效')
-    for (let number = start; number <= end; number++) numbers.add(number)
-  }
-  selected.value = pages.value.filter((page) => numbers.has(page.originalPage)).map((page) => page.originalPage)
-}
-const removePages = (numbers) => {
-  if (numbers.length >= pages.value.length) return ElMessage.warning('至少保留一页')
-  remember()
-  pages.value = pages.value.filter((page) => !numbers.includes(page.originalPage))
-  selected.value = []
-  pageIndex.value = Math.min(pageIndex.value, Math.ceil(pages.value.length / pageSize))
-}
-const rotateSelected = () => {
-  remember()
-  pages.value.forEach((page) => {
-    if (selected.value.includes(page.originalPage)) page.rotateBy = (page.rotateBy + 90) % 360
-  })
-}
-const moveSelected = () => {
-  remember()
-  const moving = pages.value.filter((page) => selected.value.includes(page.originalPage))
-  const remaining = pages.value.filter((page) => !selected.value.includes(page.originalPage))
-  remaining.splice(Math.max(0, Math.min(remaining.length, moveTarget.value - 1)), 0, ...moving)
-  pages.value = remaining
-}
-const drop = (page) => {
-  const from = pages.value.findIndex((item) => item.originalPage === dragPage.value)
-  const to = pages.value.findIndex((item) => item.originalPage === page.originalPage)
-  if (from >= 0) move(from, to - from)
-}
-
-const chooseOutput = async () => {
-  const directory = await pickDir(form.outputDir)
-  if (directory) form.outputDir = directory
-}
-
-const execute = async () => {
-  if (!form.filePath || !pages.value.length) return ElMessage.warning('请先载入 PDF 页面')
-  const rotations = Object.fromEntries(pages.value.filter((page) => page.rotateBy).map((page) => [String(page.originalPage), page.rotateBy]))
-  const result = await callApi('pdf_page_workbench', {
-    ...form,
-    sourceSignature: sourceSignature.value,
-    pageOrder: pages.value.map((page) => page.originalPage),
-    rotations
-  })
-  if (result?.output) output.value = result.output
-}
-
-onMounted(() => {
-  window.addEventListener('ppx-open-files', acceptLaunchFiles)
-  acceptLaunchFiles()
+const form = useDraft('pdf/parts/PageWorkbenchPanel/form', {
+  filePath: '',
+  password: '',
+  outputDir: '',
+  outputName: '',
+  addPageNumbers: false,
+  pageNumberStart: 1,
+  pageNumberSkip: 0,
+  pageNumberSize: 10,
+  pageNumberFormat: 'number',
+  pageNumberPosition: 'bottom-center'
 })
-onUnmounted(() => window.removeEventListener('ppx-open-files', acceptLaunchFiles))
+const { inputFile, choosePdf, chooseOutput } = usePdfPath(form, 'pdf/pages', 'pages')
+const { sourceSignature, sourceCount, pages, thumbnails, pageIndex, pageSize, firstIndex, visiblePages, loading, loadingThumbs, loadingOrientation, previewError, loadPages, loadVisible, range, selected, selectedSet, selectRange, selectPreset, toggle, canUndo, canRedo, undo, redo, restore, reverse, remove, rotate, move, moveTarget, moveSelected, dragPage, drop } = usePdfPages(form)
+const pickAndLoad = async () => {
+  if (await choosePdf()) await loadPages()
+}
+
+const presets = [
+  ['all', '全部页面'],
+  ['visible', '本屏页面'],
+  ['odd', '原奇数页'],
+  ['even', '原偶数页'],
+  ['landscape', '当前横向页'],
+  ['portrait', '当前纵向页'],
+  ['invert', '反选'],
+  ['none', '清空选择']
+]
+const positions = [
+  ['bottom-center', '底部居中'],
+  ['bottom-left', '底部左侧'],
+  ['bottom-right', '底部右侧'],
+  ['top-center', '顶部居中'],
+  ['top-left', '顶部左侧'],
+  ['top-right', '顶部右侧']
+]
+const scope = ref('all')
+watch(sourceSignature, () => {
+  scope.value = 'all'
+})
+const outputPages = computed(() => (scope.value === 'all' ? pages.value : pages.value.filter((page) => selectedSet.value.has(page.originalPage))))
+const { shared, result, error, run } = usePdfOperation(() => ({
+  method: 'pdf_page_workbench',
+  inputAssets: [inputFile.value],
+  options: {
+    filePath: form.filePath,
+    password: form.password,
+    outputDir: form.outputDir,
+    outputName: form.outputName,
+    sourceSignature: sourceSignature.value,
+    pageOrder: outputPages.value.map((page) => page.originalPage),
+    rotations: Object.fromEntries(outputPages.value.filter((page) => page.rotateBy).map((page) => [String(page.originalPage), page.rotateBy])),
+    separatePages: scope.value === 'separate',
+    addPageNumbers: form.addPageNumbers,
+    pageNumberStart: form.pageNumberStart,
+    pageNumberSkip: form.pageNumberSkip,
+    pageNumberSize: form.pageNumberSize,
+    pageNumberFormat: form.pageNumberFormat,
+    pageNumberPosition: form.pageNumberPosition
+  }
+}))
 </script>
 
 <template>
-  <section class="panel-card">
-    <div class="panel-title">
+  <section class="panel page-workbench">
+    <header class="panel-header-flex">
       <div>
-        <h3>PDF 页面工作台</h3>
-        <p>缩略图预览、重排、旋转、删除，并可统一添加页码。</p>
+        <h4>PDF 页面工作台</h4>
+        <p>拖动缩略图重排，按住 Shift 点击可连续选择。导出时沿用当前顺序和旋转角度。</p>
       </div>
-      <el-button :loading="loadingPreview" @click="choosePdf">选择 PDF</el-button>
-    </div>
-    <el-form label-position="top">
+      <el-button :loading="loading" @click="pickAndLoad">选择 PDF</el-button>
+    </header>
+    <el-form label-position="top" @submit.prevent>
       <div class="path-row">
-        <el-input v-model="form.filePath" placeholder="选择 PDF 文件" @change="loadPages" />
-        <el-input v-model="form.password" type="password" show-password placeholder="源文件密码（如有）" />
+        <el-input v-model="form.filePath" placeholder="选择 PDF 文件" aria-label="源 PDF" @change="loadPages" />
+        <el-input v-model="form.password" type="password" show-password autocomplete="new-password" placeholder="源文件密码（如有）" aria-label="源文件密码" @keyup.enter="loadPages" />
       </div>
+      <span v-if="form.password" class="pdf-note">导出的文件不继承源 PDF 的密码。</span>
       <div class="page-toolbar">
-        <span>原 {{ sourceCount }} 页 → 保留 {{ pages.length }} 页</span>
-        <el-button size="small" :disabled="!undoStack.length" @click="undo">撤销</el-button>
-        <el-button size="small" :disabled="!redoStack.length" @click="redo">重做</el-button>
-        <el-button size="small" :disabled="!pages.length" @click="restoreOrder">恢复原顺序</el-button>
-        <el-button size="small" :disabled="!form.filePath" :loading="loadingPreview" @click="loadPages">重新载入</el-button>
+        <strong>原 {{ sourceCount }} 页 → 保留 {{ pages.length }} 页</strong>
+        <el-button size="small" :disabled="!canUndo" @click="undo">撤销</el-button>
+        <el-button size="small" :disabled="!canRedo" @click="redo">重做</el-button>
+        <el-button size="small" :disabled="pages.length < 2" @click="reverse">整本倒序</el-button>
+        <el-button size="small" :disabled="!pages.length" @click="restore">恢复原顺序</el-button>
+        <el-button size="small" :disabled="!form.filePath" :loading="loading" @click="loadPages">重新载入</el-button>
+        <SourceConversion v-if="form.filePath" :files="[inputFile || form.filePath]" :disabled="loading" />
       </div>
-      <div v-if="pages.length" class="page-toolbar">
-        <el-input v-model="pageRange" placeholder="原页码范围：1-8,12" style="width: 170px" @keyup.enter="selectRange" />
-        <el-button size="small" @click="selectRange">批选</el-button>
-        <el-button size="small" @click="selected = selected.length === pages.length ? [] : pages.map((item) => item.originalPage)">全选 / 清空</el-button>
-        <el-button size="small" :disabled="!selected.length" @click="rotateSelected">旋转所选</el-button>
-        <el-button size="small" type="danger" :disabled="!selected.length" @click="removePages(selected)">删除所选 {{ selected.length || '' }}</el-button>
-      </div>
-      <div v-if="selected.length" class="page-toolbar"><span>移动所选页面至新位置：</span><el-input-number v-model="moveTarget" :min="1" :max="pages.length" /><el-button @click="moveSelected">移动</el-button></div>
-      <el-pagination v-if="pages.length" v-model:current-page="pageIndex" :page-size="pageSize" :total="pages.length" layout="prev, pager, next, jumper, total" />
-      <div v-if="pages.length" class="page-grid">
-        <article v-for="(page, index) in visiblePages" :key="page.originalPage" class="page-card" draggable="true" @dragstart="dragPage = page.originalPage" @dragover.prevent @drop.prevent="drop(page)">
-          <div class="thumb-wrap"><img v-if="thumbnails[page.originalPage]" :src="thumbnails[page.originalPage]" :alt="`第 ${page.originalPage} 页`" :style="{ transform: `rotate(${page.rotateBy}deg)` }" /><span v-else>正在加载缩略图</span></div>
-          <el-checkbox :model-value="selected.includes(page.originalPage)" @change="selected = $event ? [...selected, page.originalPage] : selected.filter((number) => number !== page.originalPage)">原第 {{ page.originalPage }} 页</el-checkbox>
-          <small>新第 {{ (pageIndex - 1) * pageSize + index + 1 }} 页 · 旋转 {{ page.rotateBy }}°</small>
-          <div class="page-actions">
-            <el-button text :disabled="pageIndex === 1 && index === 0" @click="move((pageIndex - 1) * pageSize + index, -1)">←</el-button>
-            <el-button text @click="rotate(page)">旋转</el-button>
-            <el-button text :disabled="(pageIndex - 1) * pageSize + index === pages.length - 1" @click="move((pageIndex - 1) * pageSize + index, 1)">→</el-button>
-            <el-button text type="danger" :disabled="pages.length === 1" @click="removePages([page.originalPage])">删除</el-button>
-          </div>
-        </article>
-      </div>
-      <el-empty v-else :image-size="70" description="选择 PDF 后显示页面缩略图" />
+      <el-alert v-if="previewError" :title="previewError" type="error" :closable="false">
+        <el-button v-if="pages.length" link type="primary" @click="loadVisible">重试缩略图</el-button>
+      </el-alert>
 
-      <div class="options-row">
+      <template v-if="pages.length">
+        <div class="selection-row">
+          <el-input v-model="range" class="range-input" placeholder="原页码范围：1-8,12" aria-label="原页码范围" clearable @keyup.enter="selectRange" />
+          <el-button @click="selectRange">批选</el-button>
+          <el-dropdown trigger="click" @command="selectPreset">
+            <el-button :loading="loadingOrientation">快速选择 ▾</el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item v-for="item in presets" :key="item[0]" :command="item[0]" :divided="item[0] === 'invert'">{{ item[1] }}</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+          <span class="selection-count" aria-live="polite">已选 {{ selected.length }} 页</span>
+          <el-button v-if="selected.length" text size="small" @click="selectPreset('none')">清空</el-button>
+        </div>
+        <div v-if="selected.length" class="page-toolbar selected-actions">
+          <el-button size="small" @click="rotate(selected, -90)">向左旋转</el-button>
+          <el-button size="small" title="顺时针旋转 90°" @click="rotate(selected)">旋转所选</el-button>
+          <el-button size="small" type="danger" plain :disabled="selected.length === pages.length" @click="remove(selected)">删除所选 {{ selected.length }}</el-button>
+          <span>移至第</span>
+          <el-input-number v-model="moveTarget" size="small" aria-label="移动目标位置" :precision="0" :min="1" :max="pages.length - selected.length + 1" />
+          <el-button size="small" :disabled="!moveTarget || selected.length === pages.length" @click="moveSelected">移动</el-button>
+        </div>
+        <el-pagination v-if="pages.length > pageSize" v-model:current-page="pageIndex" small :pager-count="5" :page-size="pageSize" :total="pages.length" layout="prev, pager, next, jumper" />
+        <div class="page-grid" :aria-busy="loadingThumbs">
+          <article v-for="(page, index) in visiblePages" :key="page.originalPage" class="page-card" :class="{ selected: selectedSet.has(page.originalPage) }" draggable="true" @dragstart="dragPage = page.originalPage" @dragend="dragPage = null" @dragover.prevent @drop.stop.prevent="drop(firstIndex + index)">
+            <button type="button" class="thumb-wrap" :aria-label="'选择原第 ' + page.originalPage + ' 页'" :aria-pressed="selectedSet.has(page.originalPage)" @click="toggle(page.originalPage, $event.shiftKey)">
+              <img v-if="thumbnails.has(page.originalPage)" :src="thumbnails.get(page.originalPage)" draggable="false" alt="" :style="{ transform: 'rotate(' + page.rotateBy + 'deg)' }" />
+              <span v-else>{{ loadingThumbs ? '正在加载缩略图' : '暂无缩略图' }}</span>
+            </button>
+            <el-checkbox :model-value="selectedSet.has(page.originalPage)" @change="toggle(page.originalPage)">原第 {{ page.originalPage }} 页</el-checkbox>
+            <small
+              >新第 {{ firstIndex + index + 1 }} 页<span v-if="page.rotateBy"> · 旋转 {{ page.rotateBy }}°</span></small
+            >
+            <div class="page-actions">
+              <el-button text size="small" aria-label="前移一页" :disabled="firstIndex + index === 0" @click="move(firstIndex + index, -1)">←</el-button>
+              <el-button text size="small" @click="rotate([page.originalPage])">旋转</el-button>
+              <el-button text size="small" aria-label="后移一页" :disabled="firstIndex + index === pages.length - 1" @click="move(firstIndex + index, 1)">→</el-button>
+              <el-button text size="small" type="danger" :disabled="pages.length === 1" @click="remove([page.originalPage])">删除</el-button>
+            </div>
+          </article>
+        </div>
+      </template>
+      <el-empty v-else-if="!previewError" :image-size="60" :description="loading ? '正在载入页面' : '选择 PDF 后显示页面缩略图'" />
+
+      <div v-if="pages.length" class="export-options">
+        <el-radio-group v-model="scope" aria-label="导出范围">
+          <el-radio-button label="all">保留全部 {{ pages.length }} 页</el-radio-button>
+          <el-radio-button label="selected">只提取所选</el-radio-button>
+          <el-radio-button label="separate">所选每页一份</el-radio-button>
+        </el-radio-group>
         <el-checkbox v-model="form.addPageNumbers">添加页码</el-checkbox>
-        <el-input-number v-model="form.pageNumberStart" :min="0" :disabled="!form.addPageNumbers" />
-        <el-select v-model="form.pageNumberPosition" :disabled="!form.addPageNumbers"> <el-option label="底部居中" value="bottom-center" /><el-option label="底部左侧" value="bottom-left" /><el-option label="底部右侧" value="bottom-right" /> <el-option label="顶部居中" value="top-center" /><el-option label="顶部左侧" value="top-left" /><el-option label="顶部右侧" value="top-right" /> </el-select>
+      </div>
+      <div v-if="pages.length && form.addPageNumbers" class="number-options">
+        <el-form-item label="跳过封面页数"><el-input-number v-model="form.pageNumberSkip" :min="0" :max="Math.max(0, outputPages.length - 1)" :precision="0" /></el-form-item>
+        <el-form-item label="起始编号"><el-input-number v-model="form.pageNumberStart" :min="0" :precision="0" /></el-form-item>
+        <el-form-item label="字号"><el-input-number v-model="form.pageNumberSize" :min="6" :max="48" /></el-form-item>
+        <el-form-item label="位置">
+          <el-select v-model="form.pageNumberPosition"><el-option v-for="item in positions" :key="item[0]" :value="item[0]" :label="item[1]" /></el-select>
+        </el-form-item>
+        <el-form-item label="格式">
+          <el-select v-model="form.pageNumberFormat"><el-option label="仅页码" value="number" /><el-option label="页码 / 总页数" value="total" /></el-select>
+        </el-form-item>
       </div>
       <div class="path-row output-row">
-        <el-input v-model="form.outputDir" placeholder="输出目录"
-          ><template #append><el-button @click="chooseOutput">选择</el-button></template></el-input
-        >
-        <el-input v-model="form.outputName" placeholder="输出文件名" />
+        <el-input v-model="form.outputDir" placeholder="输出目录" aria-label="输出目录">
+          <template #append><el-button @click="chooseOutput">选择</el-button></template>
+        </el-input>
+        <el-input v-model="form.outputName" :placeholder="scope === 'separate' ? '文件名前缀' : '输出文件名'" aria-label="输出文件名" />
       </div>
       <div class="footer-actions">
-        <el-button type="primary" :loading="shared.loading" :disabled="!pages.length" @click="execute">生成新 PDF</el-button>
-        <el-button v-if="output" @click="openPath(output)">打开结果</el-button>
+        <span v-if="pages.length" class="pdf-note">{{ !outputPages.length ? '请先选择页面' : '将导出 ' + outputPages.length + ' 页，共 ' + (scope === 'separate' ? outputPages.length : 1) + ' 份 PDF' }}</span>
+        <el-button type="primary" :loading="shared.loading" :disabled="!outputPages.length || loadingOrientation" @click="run">生成新 PDF</el-button>
       </div>
+      <el-alert v-if="error" type="error" :title="error" :closable="false" />
     </el-form>
+    <PdfResults :result="result" />
   </section>
 </template>
 
 <style scoped>
-.panel-card {
-  border: 1px solid var(--ppx-glass-border);
-  border-radius: 14px;
-  padding: 18px;
-  background: var(--ppx-bg-elevated);
-}
-.panel-title,
 .page-toolbar,
+.selection-row,
 .footer-actions,
-.options-row {
+.export-options {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
 }
-.panel-title {
-  justify-content: space-between;
-  margin-bottom: 14px;
-}
-h3 {
-  margin: 0 0 4px;
-}
-p {
-  margin: 0;
-  color: var(--ppx-text-muted);
-  font-size: 13px;
+.page-workbench .el-button + .el-button {
+  margin-left: 0;
 }
 .path-row {
   display: grid;
-  grid-template-columns: 2fr 1fr;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
   gap: 10px;
 }
-.page-toolbar {
-  justify-content: flex-end;
-  margin: 14px 0 10px;
+.page-toolbar,
+.selection-count {
   font-size: 13px;
-  color: var(--ppx-text-muted);
+  color: var(--ppx-text-secondary);
 }
-.page-toolbar span {
+.page-toolbar strong,
+.footer-actions span {
   margin-right: auto;
+}
+.selected-actions {
+  padding: 9px;
+  border-radius: var(--ppx-radius-sm);
+  background: var(--ppx-bg-active);
+}
+.selected-actions > span,
+.selection-count {
+  margin-left: auto;
+}
+.range-input {
+  width: min(180px, 100%);
+}
+.page-workbench .el-pagination {
+  flex-wrap: wrap;
+  margin: 8px 0;
 }
 .page-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(150px, 100%), 1fr));
   gap: 10px;
-  max-height: 480px;
+  max-height: clamp(250px, 45vh, 480px);
   overflow: auto;
   padding: 3px;
+  overscroll-behavior: contain;
 }
 .page-card {
   min-width: 0;
   border: 1px solid var(--ppx-glass-border);
-  border-radius: 10px;
+  border-radius: var(--ppx-radius-md);
   padding: 8px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  background: var(--ppx-bg-soft);
+  background: var(--ppx-bg-base);
+}
+.page-card.selected {
+  background: var(--ppx-bg-active);
+  border-color: var(--accent);
 }
 .thumb-wrap {
-  height: 178px;
+  padding: 0;
+  aspect-ratio: 1;
   display: grid;
   place-items: center;
   overflow: hidden;
-  background: white;
-  border-radius: 6px;
+  background: #fff;
+  color: #55616f;
+  border-radius: var(--ppx-radius-sm);
+  border: 0;
+  cursor: pointer;
+}
+.thumb-wrap:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 .thumb-wrap img {
-  max-width: 100%;
-  max-height: 100%;
-  transition: transform 0.2s;
-}
-.page-card strong {
-  font-size: 12px;
+  object-fit: contain;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
 }
 .page-card small {
   color: var(--ppx-text-muted);
 }
 .page-actions {
   display: flex;
-  justify-content: center;
+  justify-content: space-between;
   flex-wrap: wrap;
+  margin-top: 4px;
 }
-.options-row {
-  margin: 16px 0;
+.page-actions .el-button {
+  padding: 5px;
 }
-.options-row .el-select {
-  width: 160px;
+.number-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(152px, 1fr));
+  gap: 0 10px;
 }
-.output-row {
-  margin-top: 10px;
+.number-options .el-input-number,
+.number-options .el-select {
+  width: 100%;
 }
 .footer-actions {
   justify-content: flex-end;
-  margin-top: 14px;
 }
-@media (max-width: 850px) {
+@container (max-width: 540px) {
   .path-row {
     grid-template-columns: 1fr;
   }

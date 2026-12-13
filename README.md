@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/Vue-3.0+-4FC08D?style=flat-square&logo=vue.js&logoColor=white" alt="Vue 3" />
   <img src="https://img.shields.io/badge/Python-3.10-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10" />
   <img src="https://img.shields.io/badge/Pywebview-5.0+-FFD43B?style=flat-square&logo=python&logoColor=blue" alt="Pywebview" />
-  <img src="https://img.shields.io/badge/version-2.18.3-2b6fff?style=flat-square" alt="Version 2.18.3" />
+  <img src="https://img.shields.io/badge/version-2.19.0-2b6fff?style=flat-square" alt="Version 2.19.0" />
   <img src="https://img.shields.io/badge/License-AGPL--3.0-green?style=flat-square" alt="License" />
 </p>
 
@@ -20,51 +20,44 @@
 
 ## 📖 简介
 
-**PPX 2.18.3** 是一款面向日常办公的本地桌面工作台。它通过 Vue 3 提供统一界面，由 Python 在本机完成图片、PDF、Word、Excel、全文检索和文件批处理；文件默认不上传到第三方服务。
+**PPX** 把图片、办公文档、媒体和文件批处理放在同一个桌面工作台。文件默认在本机处理。可将上一步的结果直接送入下一项工具，重复操作可以保存成工作流。
 
-2.18.1 在 PDF 工具中新增 CAJ 转 PDF：本地批量转换、逐项结果、失败项重试和同名输出保护，并修复任务中心搜索条件切换期间的刷新等待。支持内嵌 PDF 的 CAJ，HN、C8 和加密格式暂不支持；本版冻结构建和自动发版以 Tag CI 成功为准。
+当前分支以 [v2.19.0](docs/releases/v2.19.0.md) 为基线。本轮开发中的改动覆盖 13 个模块、61 个功能入口，详见[逐项竞品对照](docs/benchmarks/README.md)。文档区分已有能力、本轮改动和仍需核对的限制。此处描述源码状态，已发布安装包以对应版本说明为准。
 
-2.18.3 延续网页采集默认浏览器缓存修正，补齐冻结探针中文报告的输出兼容，并保留浏览器内核重新检测入口。v2.18.2 的 Tag CI 在 Windows 探针打印报告时因控制台编码失败，未正式发布；详见 [v2.18.3 发布说明](docs/releases/v2.18.3.md)。
-
-定位、目标用户、14 个模块的输入输出与异常设计、协作流程、优先级和扩展边界见 [统一工具箱设计方案](docs/toolbox-design.md)。
+快速定位常见操作可查看[格式转换与选页](docs/benchmarks/conversion.md)、[PDF 页面处理](docs/benchmarks/pdf.md)、[Word 与 Excel](docs/benchmarks/office.md)、[工作区与任务中心](docs/benchmarks/workspace.md)。模块协作约定见[统一工具箱设计方案](docs/toolbox-design.md)。
 
 ## ✨ 主要功能
 
-PPX 2.18.3 的核心能力包括：
-
 ### 📄 文档与数据
 
-- **转换中心**：通过本机 FlyingMouse Format 引擎统一处理图片、文本、Office / WPS、PDF、音频、视频、电子书与 ZIP，支持混合批量、目标格式记忆、图片合成 PDF 和 PDF 合并。
-- **PDF 工具**：CAJ 转 PDF、合并、拆分、压缩、切割、页面缩略图重排、页码、水印、永久脱敏及 AES-256 安全副本；PDF / Word / 图片互转集中在转换中心。
-- **离线 OCR**：识别图片或扫描 PDF，可生成纯文本、可搜索 PDF，并将规则表格导出为 Excel / CSV / JSON。
-- **Word 工具**：按结构或真实页码拆分、切割及多文档合并。
-- **Excel 工具**：结构预览、数据清洗、列画像、质量报告、按列拆分及多表合并。
-- **文档中心**：对 PDF、Word、Excel、Markdown 等本地文档或单文件建立增量全文索引，离线搜索并提示过期、变化或缺失的源文件。
-- **文本诊断**：支持 JSON 查询、文本与列表 Diff，以及不上传、不落任务历史的 JWT 结构与时效诊断。
+- [转换中心](docs/benchmarks/conversion.md)支持混合文件队列、统一或逐份指定目标和页码、图片排版与整份 PDF 合并。PDF 转 Word、带边框的文字表格及规则扫描表格转 Excel、逐页转图和静态图片格式转换均有本机处理方式。文档转 Markdown 可连同引擎生成的配图一起保存。其他格式按本机可用引擎列出。
+- [PDF 工具](docs/benchmarks/pdf.md)支持按缩略图选页、重排、旋转、编号、合并、拆分、压缩、提取文字和图片，以及创建安全副本。CAJ 转换限内嵌 PDF 的文档。
+- [OCR 与文档中心](docs/benchmarks/documents.md)支持图片和 PDF 文字校对、生成可检索的 PDF、识别表格，以及为本机文档建立增量索引和定位原文。
+- [Word 工具](docs/benchmarks/office.md)支持按标题或页码拆分、切割、合并前检查版式、按范围批量替换。实际页码受本机 LibreOffice 排版影响。
+- [Excel 工具](docs/benchmarks/office.md)支持预览结构、数据质检、字段映射、多列排序、两表核对、拆分与合并。
+- [文本工具](docs/benchmarks/media-text.md)支持 JSON 格式化与查询、大小写转换、去重、批量替换和差异对比。JWT 只在本机解码和检查时间，不验签。
 
 ### 🖼️ 图片与媒体
 
-- **图片处理**：批量压缩、裁剪、水印、旋转翻转、拼接、批量命名与 OCR；格式转换和合成 PDF 集中在转换中心。
-- **视频处理（可选）**：使用 FFmpeg 完成压缩、截取、音频提取与合并；格式转换集中在转换中心。
+- [图片与印章](docs/benchmarks/images.md)支持批量压缩、裁剪、水印、旋转、拼接、批量命名及图章素材制作。图片转 PDF 在转换中心完成。
+- [视频处理](docs/benchmarks/media-text.md)使用 FFmpeg 完成压缩、截取、音频提取与合并。格式转换集中在转换中心。
 
 ### 🛠️ 文件与自动化
 
-- **文件批处理**：完整性可核对的搜索、分类、复制、安全删除、回收站恢复、批量改名与撤销、重复候选审查、Excel 核对报告及保留相对路径的压缩解压。
-- **自动化工作流**：使用安全白名单串联本地工具，包含图片压缩归档、Excel 清洗质检、文本去重统一格式、搜索归档、重复扫描核对报告等 7 个内置模板，支持结果字段选择、数据预览与复制、配置预检、部分成功策略、失败续跑、周期运行和目录监听。
-- **网页数据采集**：点选字段、翻页采集并导出 Excel / Word。
-- **安全边界**：删除操作可恢复且必须预览；重命名不覆盖；系统启动项只读。
+- [文件批处理](docs/benchmarks/files.md)涵盖搜索、按规则分类、复制、批量改名、查重审查、压缩和选择性解压。删除前先核对清单，再移入 PPX 回收站。
+- [自动化工作流](docs/benchmarks/automation.md)可引用前序结果、保存模板、配置失败策略、定时触发或监听目录。运行前检查配置，续跑前核对已完成项目。
+- [网页数据采集](docs/benchmarks/automation.md)先核对列表与详情样本，再逐页采集。保存在本机的批次可选列、筛选、去重，导出为 Excel、Word、CSV 或 JSON。
 
 ### 🧭 工作台
 
-- **任务中心**：持久保存队列与历史，支持筛选分页、批量取消/重试、7 天趋势、方法可靠性、失败诊断、多输出资产、输入来源逐层查看，以及带来源的 JSON/CSV 导出和可预览清理。
-- **模块中心**：按需开启可选能力，并检查 OCR、FFmpeg、LibreOffice 与 Playwright 依赖。
-- **全局搜索**：按 `Ctrl/⌘ + K` 搜索工具或具体动作。
-- **结果接力**：在“检查结果 / 继续处理”中选择兼容操作，预先查看可发送数量和跳过原因；覆盖图片、转换、PDF、Word、Excel、索引、归档和视频，CAJ 文件可接力到 PDF 工具。
-- **设置与维护**：跨平台健康检查、SHA-256 完整备份、延迟安全恢复、隐私诊断报告及窗口状态记忆；旧版备份继续兼容并明确标注校验等级。
+- 用 `Ctrl/⌘ + K` 搜索工具、具体操作或转换方向，`Ctrl/⌘ + D` 收藏当前操作。工具与能力页面列出缺失组件及受影响的功能。
+- [任务中心](docs/benchmarks/workspace.md)可暂停队列、调整等待顺序、核对逐项结果、批量取消或重试，也可将失败的文件带回工具修改参数。导出历史可选择 JSON、摘要 CSV 或逐文件明细 CSV。
+- 选择已有成品后可继续处理。交接前核对文件是否仍在原处，支持的目标按格式和数量过滤。接收后可修改参数，再手动执行。
+- [设置与维护](docs/benchmarks/maintenance.md)支持本机健康检查、分类备份、重启恢复和诊断报告预览。网页采集的登录会话由用户单独选择是否备份。
 
 ## 🏗️ 技术栈
 
-本项目采用前后端分离的架构设计，确保了代码的可维护性和扩展性。
+桌面窗口通过 pywebview 调用 Python 服务。前端负责输入、预览和结果核对，任务队列与文件写入由本机服务管理。
 
 | 模块 | 技术选型 | 说明 |
 | :--- | :--- | :--- |
@@ -87,10 +80,10 @@ PPX 2.18.3 的核心能力包括：
 - **Node.js** (18+；仅开发和自行构建需要，安装包已内置运行时)
 - **pnpm** (8.x+)
 - **Python** (3.10)
-- **OCR 运行时**（随完整安装包提供，无需联网识别）
-- **FFmpeg**（可选；视频转换、压缩、截取、音频提取需要 `ffmpeg` 与 `ffprobe`）
-- **LibreOffice**（可选；Word 按真实页码拆分/切割需要）
-- **FlyingMouse Format**（已作为固定上游组件内置，安装版无需单独安装）
+- **OCR 运行时**（识别功能需要本机模型与推理组件）
+- **FFmpeg**（视频处理需要 `ffmpeg` 和 `ffprobe`）
+- **LibreOffice**（Word 的实际页码拆分、切割及 Office 转 PDF 版式预览需要）
+- **FlyingMouse Format**（内置的上游转换组件，可用格式按实际安装和平台检测）
 
 ### 安装步骤
 
@@ -127,7 +120,7 @@ pnpm run test
 # 文件兼容、单文件限制、路径去重等接力规则（Node.js 内置测试）
 pnpm run test:gui
 
-# 浏览器 → 本机 API → 真实输出、18 个接力目标、模块导航和文本/收藏交互
+# 浏览器、本机 API 与真实输出流程，覆盖范围以 tests/e2e 为准
 pnpm run test:e2e
 ```
 

@@ -12,7 +12,6 @@ usage: 调用window.pywebview.api.<methodname>(<parameters>)从Javascript执行
 import getpass
 import json
 import os
-import platform
 import shutil
 import subprocess
 import time
@@ -142,14 +141,14 @@ class SystemInfoMixin():
         except Exception as exc:
             return api_error(f'定位文件失败：{exc}', path=target)
 
-    def system_pyCreateFileDialog(self, fileTypes=None, directory=''):
+    def system_pyCreateFileDialog(self, fileTypes=None, directory='', allowMultiple=True):
         '''打开文件对话框'''
         # 可选文件类型
         # fileTypes = ['Excel表格 (*.xlsx;*.xls)']
         if fileTypes is None:
             fileTypes = ['全部文件 (*.*)']
         fileTypes = tuple(fileTypes)    # 要求必须是元组
-        result = self._window.create_file_dialog(dialog_type=webview.OPEN_DIALOG, directory=directory, allow_multiple=True, file_types=fileTypes)
+        result = self._window.create_file_dialog(dialog_type=webview.OPEN_DIALOG, directory=directory, allow_multiple=bool(allowMultiple), file_types=fileTypes)
         resList = list()
         if result is not None:
             for res in result:

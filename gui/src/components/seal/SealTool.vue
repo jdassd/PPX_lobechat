@@ -1,184 +1,219 @@
 ﻿<template>
   <div class="tool-scroll">
-    <div class="seal-tool">
-      <section v-if="state.locked" class="panel lock-panel">
-        <header>
-          <h4>敏感功能访问确认</h4>
-          <p>生成的印章可能用于正式文件，进入前请输入访问密码。</p>
-        </header>
-        <el-form label-width="110px">
-          <el-form-item label="访问密码">
-            <el-input v-model="state.password" type="password" autocomplete="off" placeholder="请输入访问密码" show-password @keyup.enter="unlockSeal" />
-          </el-form-item>
-          <el-form-item>
-            <el-button type="primary" @click="unlockSeal">解锁公章生成</el-button>
-          </el-form-item>
-          <el-alert v-if="state.passwordError" type="error" :closable="false" show-icon>
-            {{ state.passwordError }}
-          </el-alert>
-        </el-form>
-      </section>
-      <section v-else class="panel config-panel">
+    <div v-if="state.locked" class="panel lock-panel">
+      <header>
+        <h4>印章图形</h4>
+        <p>请输入访问密码，进入本地 PNG 图形编辑器。</p>
+      </header>
+      <el-form label-width="88px" @submit.prevent="unlockSeal">
+        <el-form-item label="访问密码">
+          <el-input v-model="state.password" type="password" autocomplete="off" placeholder="请输入访问密码" show-password />
+        </el-form-item>
+        <el-form-item>
+          <el-button type="primary" native-type="submit">进入编辑器</el-button>
+        </el-form-item>
+        <el-alert v-if="state.passwordError" type="error" :closable="false" show-icon>{{ state.passwordError }}</el-alert>
+      </el-form>
+    </div>
+
+    <div v-else class="seal-tool">
+      <section class="panel config-panel">
         <header>
           <h4>模板与文字</h4>
-          <p>内置圆形企业公章模板，文字与样式都可以调整</p>
+          <p>文字沿圆弧或椭圆弧排列。清空任一行即可隐藏对应文字。</p>
         </header>
-        <el-form :model="state.form" label-width="110px" class="form-grid">
+        <el-form :model="state.form" label-width="100px" :disabled="activity === 'export'">
           <el-form-item label="模板">
-            <el-radio-group v-model="state.template">
-              <el-radio-button label="round">圆形公章</el-radio-button>
-              <el-radio-button label="ellipse">椭圆公章</el-radio-button>
-            </el-radio-group>
-          </el-form-item>
-          <el-form-item label="上环文字">
-            <el-input v-model="state.form.topText" placeholder="示例：某某科技有限公司" />
-          </el-form-item>
-          <el-form-item label="中心文字">
-            <el-input v-model="state.form.middleText" placeholder="示例：公章 / 专用章" />
-          </el-form-item>
-          <el-form-item label="下环文字">
-            <el-input v-model="state.form.bottomText" placeholder="示例：统一社会信用代码" />
-          </el-form-item>
-          <el-form-item label="印章颜色">
             <div class="field-row">
-              <el-color-picker v-model="state.form.color" show-alpha :predefine="predefinedColors" />
-              <el-input-number v-model="state.form.alpha" :min="60" :max="255" controls-position="right" />
-              <span class="hint">透明度</span>
+              <el-radio-group v-model="state.template">
+                <el-radio-button value="round">圆形</el-radio-button>
+                <el-radio-button value="ellipse">椭圆形</el-radio-button>
+              </el-radio-group>
+              <label v-if="state.template === 'ellipse'">
+                高宽比
+                <el-input-number v-model="state.form.ellipseRatio" :min="0.45" :max="0.95" :step="0.01" :precision="2" controls-position="right" />
+              </label>
+            </div>
+          </el-form-item>
+          <el-form-item v-for="line in lines" :key="line.text" :label="line.label">
+            <el-input v-model="state.form[line.text]" :maxlength="128" clearable placeholder="留空隐藏" />
+          </el-form-item>
+          <el-form-item label="颜色">
+            <div class="field-row">
+              <el-color-picker v-model="state.form.color" :predefine="predefinedColors" color-format="hex" aria-label="印章颜色" />
+              <label>
+                不透明度
+                <el-input-number v-model="state.form.alpha" :min="30" :max="255" :precision="0" controls-position="right" />
+              </label>
+              <span class="hint">{{ Math.round(((state.form.alpha || 220) * 100) / 255) }}%</span>
+              <el-switch v-model="state.form.starEnabled" active-text="五角星" />
             </div>
           </el-form-item>
         </el-form>
 
-        <header class="mt40">
-          <h4>细节参数</h4>
-          <p>调整尺寸、描边、字体与五角星参数</p>
+        <el-collapse class="details">
+          <el-collapse-item title="外环与五角星" name="outline">
+            <p class="hint">以下尺寸按基础画布计算，设置导出宽度会等比缩放图形。</p>
+            <div class="outline-grid">
+              <div v-for="field in outline" :key="field.key">
+                <label>{{ field.label }}（px）</label>
+                <el-slider v-model="state.form[field.key]" show-input :min="field.min" :max="field.max" :aria-label="field.label" :disabled="activity === 'export' || (field.key === 'starRadius' && !state.form.starEnabled)" />
+              </div>
+            </div>
+          </el-collapse-item>
+          <el-collapse-item title="字体与文字排版" name="type">
+            <el-form label-width="84px" :disabled="activity === 'export'">
+              <el-form-item v-for="font in fonts" :key="font.key" :label="font.label">
+                <div class="file-row">
+                  <el-input v-model="state.form[font.key]" readonly placeholder="自动使用本机字体" />
+                  <el-button @click="selectResource(font.key)">选择</el-button>
+                  <el-button v-if="state.form[font.key]" text @click="state.form[font.key] = ''">重置</el-button>
+                </div>
+              </el-form-item>
+            </el-form>
+            <div class="type-grid">
+              <fieldset v-for="line in lines" :key="line.text" :disabled="activity === 'export' || !state.form[line.text]">
+                <legend>{{ line.label }}</legend>
+                <label>
+                  字号
+                  <el-input-number v-model="state.form['fontSize' + line.field]" :min="line.min" :max="line.max" :precision="0" controls-position="right" />
+                </label>
+                <label>
+                  字宽比例
+                  <el-input-number v-model="state.form['fontRatio' + line.field]" :min="0.3" :max="line.maxRatio" :step="0.05" :precision="2" controls-position="right" />
+                </label>
+                <label>
+                  描边
+                  <el-input-number v-model="state.form['stroke' + line.field]" :min="0" :max="4" :precision="0" controls-position="right" />
+                </label>
+                <label>
+                  {{ line.spanLabel }}
+                  <el-input-number v-model="state.form[line.angle]" :min="1" :max="line.maxAngle" :precision="0" controls-position="right" />
+                </label>
+                <label v-if="line.field === 'Middle'">
+                  中心位置
+                  <el-input-number v-model="state.form.middleRadius" :min="60" :max="260" :precision="0" controls-position="right" />
+                </label>
+              </fieldset>
+            </div>
+          </el-collapse-item>
+          <el-collapse-item title="纹理图片" name="texture">
+            <p class="hint">用图片的明暗控制纹理，深色区域会变淡。透明区域保留原色。</p>
+            <el-form label-width="84px" :disabled="activity === 'export'">
+              <el-form-item label="纹理文件">
+                <div class="file-row">
+                  <el-input v-model="state.form.texturePath" readonly placeholder="可选本地图片" />
+                  <el-button @click="selectResource('texturePath')">选择</el-button>
+                  <el-button v-if="state.form.texturePath" text @click="state.form.texturePath = ''">清除</el-button>
+                </div>
+              </el-form-item>
+              <el-form-item v-if="state.form.texturePath" label="强度（%）">
+                <el-slider v-model="state.form.textureStrength" show-input :min="0" :max="100" />
+              </el-form-item>
+            </el-form>
+          </el-collapse-item>
+        </el-collapse>
+
+        <header>
+          <h4>PNG 输出</h4>
+          <p>分辨率决定打印参考尺寸，像素数量由导出宽度决定。</p>
         </header>
-        <div class="param-grid">
-          <div class="param-card">
-            <p class="label">外环半径 (px)</p>
-            <el-slider v-model="state.form.outerRadius" :min="160" :max="320" :step="10" show-input />
-          </div>
-          <div class="param-card">
-            <p class="label">圆环边距</p>
-            <el-slider v-model="state.form.edge" :min="4" :max="24" :step="1" show-input />
-          </div>
-          <div class="param-card">
-            <p class="label">描边粗细</p>
-            <el-slider v-model="state.form.border" :min="8" :max="32" :step="1" show-input />
-          </div>
-          <div class="param-card">
-            <p class="label">五星尺寸</p>
-            <el-slider v-model="state.form.starRadius" :min="40" :max="160" :step="2" show-input />
-            <el-switch v-model="state.form.starEnabled" size="small" active-text="显示五角星" />
-          </div>
-        </div>
-
-        <el-divider />
-
-        <div class="typography-grid">
-          <div>
-            <p class="title">上环文字</p>
+        <el-form label-width="100px" :disabled="activity === 'export'">
+          <el-form-item label="背景">
+            <el-radio-group v-model="state.form.background">
+              <el-radio-button value="transparent">透明</el-radio-button>
+              <el-radio-button value="white">白色</el-radio-button>
+            </el-radio-group>
+          </el-form-item>
+          <el-form-item label="导出宽度">
             <div class="field-row">
-              <el-input-number v-model="state.form.fontSizeTop" :min="24" :max="160" />
-              <el-input-number v-model="state.form.topAngle" :min="120" :max="320" />
+              <el-switch v-model="state.customWidth" active-text="自定义" />
+              <label v-if="state.customWidth">
+                <el-input-number v-model="state.form.outputWidth" :min="64" :max="4096" :precision="0" controls-position="right" aria-label="导出宽度" />
+                px
+              </label>
+              <span v-else class="hint">随基础画布调整 · {{ baseWidth }} px</span>
             </div>
-            <div class="field-row compact">
-              <el-input-number v-model="state.form.fontRatioTop" :step="0.05" :min="0.3" :max="1.2" />
-              <el-input-number v-model="state.form.strokeTop" :min="0" :max="4" />
-            </div>
-          </div>
-          <div>
-            <p class="title">中心文字</p>
+          </el-form-item>
+          <el-form-item label="分辨率">
             <div class="field-row">
-              <el-input-number v-model="state.form.fontSizeMiddle" :min="20" :max="120" />
-              <el-input-number v-model="state.form.middleRadius" :min="60" :max="260" />
-            </div>
-            <div class="field-row compact">
-              <el-input-number v-model="state.form.fontRatioMiddle" :step="0.05" :min="0.3" :max="1.2" />
-              <el-input-number v-model="state.form.strokeMiddle" :min="0" :max="4" />
-            </div>
-          </div>
-          <div>
-            <p class="title">下环文字</p>
-            <div class="field-row">
-              <el-input-number v-model="state.form.fontSizeBottom" :min="12" :max="80" />
-              <el-input-number v-model="state.form.bottomAngle" :min="40" :max="180" />
-            </div>
-            <div class="field-row compact">
-              <el-input-number v-model="state.form.fontRatioBottom" :step="0.05" :min="0.3" :max="1.5" />
-              <el-input-number v-model="state.form.strokeBottom" :min="0" :max="4" />
-            </div>
-          </div>
-        </div>
-
-        <el-divider />
-
-        <el-form label-width="110px">
-          <el-form-item label="纹理图片">
-            <div class="field-row">
-              <el-input v-model="state.form.texturePath" placeholder="可选，为印章增加纸纹质感" readonly />
-              <el-button @click="selectTexture">选择</el-button>
-              <el-button text type="danger" @click="clearTexture" :disabled="!state.form.texturePath">清除</el-button>
+              <el-input-number v-model="state.form.outputDpi" :min="36" :max="2400" :precision="0" controls-position="right" />
+              <span>DPI</span>
             </div>
           </el-form-item>
           <el-form-item label="输出目录">
-            <div class="field-row">
-              <el-input v-model="state.outputDir" placeholder="留空则输出到 static/seals" readonly />
+            <div class="file-row">
+              <el-input v-model="state.outputDir" placeholder="默认下载目录下的 seals 文件夹" readonly />
               <el-button @click="selectOutputDir">选择</el-button>
+              <el-button v-if="state.outputDir" text @click="state.outputDir = ''">重置</el-button>
             </div>
           </el-form-item>
           <el-form-item label="文件名">
-            <el-input v-model="state.outputName" placeholder="示例：企业公章.png" />
+            <el-input v-model="state.outputName" clearable placeholder="留空按时间命名，遇到同名文件自动编号" />
           </el-form-item>
         </el-form>
-
-        <div class="actions">
-          <el-button @click="resetDefaults">恢复默认模板</el-button>
-          <el-button type="primary" :loading="state.loading" @click="runPreview">生成预览</el-button>
-          <el-button type="danger" :loading="state.loading" @click="runExport">导出 PNG</el-button>
-        </div>
       </section>
 
-      <section v-if="!state.locked" class="panel preview-panel">
-        <header>
-          <h4>实时预览</h4>
-          <p>所有参数调整后可立即查看透明 PNG 结果</p>
-        </header>
-        <div class="preview-stage">
-          <div v-if="state.preview" class="preview-box">
-            <img :src="state.preview" alt="seal preview" />
-          </div>
-          <el-empty v-else description="尚未生成预览" />
+      <section class="panel preview-panel">
+        <div class="preview-heading">
+          <h4>导出预览</h4>
+          <el-switch v-model="state.autoPreview" active-text="自动刷新" />
         </div>
-        <el-descriptions :column="1" border size="small" class="meta">
-          <el-descriptions-item label="画布尺寸"> {{ canvasSize }} px </el-descriptions-item>
-          <el-descriptions-item label="颜色 / 透明度"> {{ state.form.color }} / {{ state.form.alpha }} </el-descriptions-item>
-          <el-descriptions-item label="最近输出">
-            <template v-if="state.resultPath">
-              <el-link type="primary" @click="openOutput">{{ state.resultPath }}</el-link>
-            </template>
-            <span v-else>无</span>
-          </el-descriptions-item>
-        </el-descriptions>
+        <div class="preview-stage" :aria-busy="activity === 'preview'">
+          <el-image v-if="state.preview" :src="state.preview" :preview-src-list="[state.preview]" fit="contain" alt="印章图形预览" preview-teleported />
+          <span v-else>{{ activity === 'preview' ? '正在绘制…' : '请生成预览，核对文字与图形' }}</span>
+        </div>
+        <p class="specs">{{ width }} × {{ height }} px · {{ dpi }} DPI · 约 {{ printSize }} mm</p>
+        <el-alert v-if="error" type="error" :closable="false" show-icon>{{ error }}</el-alert>
+        <el-alert v-for="warning in state.previewWarnings" :key="warning" type="warning" :closable="false" show-icon>{{ warning }}</el-alert>
+        <div class="actions">
+          <el-button text :disabled="Boolean(activity)" @click="resetDefaults">恢复默认</el-button>
+          <el-button :loading="activity === 'preview'" :disabled="activity === 'export'" @click="runPreview">生成预览</el-button>
+          <el-button type="primary" :loading="activity === 'export'" :disabled="activity === 'preview'" @click="runExport">导出 PNG</el-button>
+        </div>
+        <div v-if="state.resultPath" class="last-output">
+          <p>上次导出</p>
+          <el-link type="primary" @click="openOutput">{{ state.resultPath }}</el-link>
+          <ResultActions v-if="state.resultAssets.length" :assets="state.resultAssets" :source-task-id="state.resultTaskId" />
+        </div>
       </section>
     </div>
   </div>
 </template>
 
 <script setup>
-import { useDraft } from '../../utils/workspace'
-import { computed, onMounted } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { callApi as pyCall, callApiRaw, hasPyApi } from '@/utils/pyapi'
+import { callApi, callApiRaw } from '@/utils/pyapi'
+import { useDraft } from '@/utils/workspace'
+import ResultActions from '../shared/ResultActions.vue'
 
-const predefinedColors = ['#d4252c', '#c11f26', '#cf1b2c', '#bb1f2c', '#a2192e']
+const predefinedColors = ['#d4252c', '#9f1425', '#12345e', '#166254', '#3d3846', '#000000']
 const SEAL_UNLOCK_PASSWORD = 'Jd_251114'
 
+const lines = [
+  { field: 'Top', text: 'topText', label: '上环文字', min: 24, max: 160, maxRatio: 1.2, angle: 'topAngle', spanLabel: '覆盖角（°）', maxAngle: 360 },
+  { field: 'Middle', text: 'middleText', label: '中心文字', min: 20, max: 120, maxRatio: 1.2, angle: 'middleAngle', spanLabel: '展开角（°）', maxAngle: 179 },
+  { field: 'Bottom', text: 'bottomText', label: '下环文字', min: 12, max: 80, maxRatio: 1.5, angle: 'bottomAngle', spanLabel: '覆盖角（°）', maxAngle: 360 }
+]
+const outline = [
+  { label: '外环半径', key: 'outerRadius', min: 120, max: 400 },
+  { label: '画布留白', key: 'edge', min: 2, max: 40 },
+  { label: '外环粗细', key: 'border', min: 6, max: 40 },
+  { label: '五角星半径', key: 'starRadius', min: 30, max: 200 }
+]
+const fonts = [
+  { label: '中文字体', key: 'fontChinesePath' },
+  { label: '英文字体', key: 'fontLatinPath' }
+]
+
 const makeDefaultForm = () => ({
-  topText: '某某科技有限公司',
-  middleText: '公章',
-  bottomText: '统一社会信用代码',
+  topText: '本地图形示例',
+  middleText: '示例',
+  bottomText: 'DESIGN',
   color: '#d4252c',
   alpha: 220,
+  ellipseRatio: 0.72,
   outerRadius: 240,
   edge: 8,
   border: 14,
@@ -189,7 +224,7 @@ const makeDefaultForm = () => ({
   fontSizeMiddle: 60,
   fontSizeBottom: 32,
   fontRatioTop: 0.66,
-  fontRatioMiddle: 0.7,
+  fontRatioMiddle: 0.72,
   fontRatioBottom: 1,
   topAngle: 270,
   middleAngle: 72,
@@ -197,137 +232,141 @@ const makeDefaultForm = () => ({
   strokeTop: 2,
   strokeMiddle: 1,
   strokeBottom: 1,
-  texturePath: ''
+  texturePath: '',
+  textureStrength: 100,
+  fontChinesePath: '',
+  fontLatinPath: '',
+  outputWidth: 1024,
+  outputDpi: 300,
+  background: 'transparent'
 })
 
 const state = useDraft('seal/SealTool/state', {
   template: 'round',
   form: makeDefaultForm(),
+  customWidth: false,
+  autoPreview: true,
   preview: '',
-  loading: false,
+  previewWarnings: [],
   outputDir: '',
-  outputName: '企业公章.png',
+  outputName: '',
   resultPath: '',
+  resultAssets: [],
+  resultTaskId: '',
   locked: true,
   password: '',
   passwordError: ''
 })
 
-const canvasSize = computed(() => (state.form.outerRadius + state.form.edge) * 2)
-
-onMounted(() => {
-  if (!state.locked && !state.preview) {
-    runPreview()
-  }
-})
-
-const ensurePyReady = () => {
-  if (!hasPyApi()) {
-    ElMessage.warning('该功能需在桌面客户端中使用')
-    return false
-  }
-  if (!window.pywebview.api.seal_generate) {
-    ElMessage.error('当前客户端缺少公章生成能力')
-    return false
-  }
-  return true
-}
-
-const buildPayload = (mode) => ({
-  mode,
+const activity = ref('')
+const error = ref('')
+const baseWidth = computed(() => ((state.form.outerRadius || 240) + (state.form.edge || 8)) * 2)
+const width = computed(() => (state.customWidth && state.form.outputWidth) || baseWidth.value)
+const height = computed(() => (state.template === 'ellipse' ? Math.round(width.value * (state.form.ellipseRatio || 0.72)) : width.value))
+const dpi = computed(() => state.form.outputDpi || 300)
+const printSize = computed(() => [width.value, height.value].map((value) => ((value / dpi.value) * 25.4).toFixed(1)).join(' × '))
+const settings = computed(() => ({
+  ...state.form,
   template: state.template,
-  topText: state.form.topText,
-  middleText: state.form.middleText,
-  bottomText: state.form.bottomText,
-  color: state.form.color,
-  alpha: state.form.alpha,
-  outerRadius: state.form.outerRadius,
-  edge: state.form.edge,
-  border: state.form.border,
-  starRadius: state.form.starRadius,
-  starEnabled: state.form.starEnabled,
-  middleRadius: state.form.middleRadius,
-  fontSizeTop: state.form.fontSizeTop,
-  fontSizeMiddle: state.form.fontSizeMiddle,
-  fontSizeBottom: state.form.fontSizeBottom,
-  fontRatioTop: state.form.fontRatioTop,
-  fontRatioMiddle: state.form.fontRatioMiddle,
-  fontRatioBottom: state.form.fontRatioBottom,
-  topAngle: state.form.topAngle,
-  middleAngle: state.form.middleAngle,
-  bottomAngle: state.form.bottomAngle,
-  strokeTop: state.form.strokeTop,
-  strokeMiddle: state.form.strokeMiddle,
-  strokeBottom: state.form.strokeBottom,
-  texturePath: state.form.texturePath,
-  outputDir: state.outputDir,
-  outputName: state.outputName
+  outputWidth: state.customWidth ? state.form.outputWidth : null
+}))
+
+let revision = 0
+let timer
+let disposed = false
+let refreshPending = false
+
+function requestRefresh() {
+  clearTimeout(timer)
+  if (state.locked || !state.autoPreview || disposed) return
+  timer = setTimeout(() => {
+    if (activity.value) refreshPending = true
+    else runPreview()
+  }, 450)
+}
+
+watch(
+  settings,
+  () => {
+    revision += 1
+    state.preview = ''
+    state.previewWarnings = []
+    error.value = ''
+    requestRefresh()
+  },
+  { flush: 'sync' }
+)
+watch(() => state.autoPreview, requestRefresh)
+onMounted(() => {
+  if (!state.locked && !state.preview) requestRefresh()
+})
+onBeforeUnmount(() => {
+  disposed = true
+  clearTimeout(timer)
 })
 
-const callSealApi = async (mode) => {
-  if (!ensurePyReady()) return null
-  state.loading = true
+async function render(mode) {
+  if (state.locked || activity.value || disposed) return
+  clearTimeout(timer)
+  refreshPending = false
+  const version = revision
+  const exporting = mode === 'export'
+  const payload = { ...settings.value, mode }
+  if (exporting) Object.assign(payload, { outputDir: state.outputDir, outputName: state.outputName })
+  error.value = ''
+  activity.value = mode
   try {
-    const { ok, data: res, message } = await pyCall(mode === 'preview' ? 'seal_generate_preview' : 'seal_generate', buildPayload(mode))
-    if (ok) {
-      if (res.preview) {
-        state.preview = res.preview
-      }
-      if (res.output) {
-        state.resultPath = res.output
-      }
-      if (message) {
-        ElMessage.success(message)
-      }
-      return res
+    const { ok, data, message } = await callApi(exporting ? 'seal_generate' : 'seal_generate_preview', payload)
+    if (disposed || (!exporting && version !== revision)) return
+    if (!ok) throw new Error(message || '未能生成图片')
+    if (version === revision) {
+      if (data.preview?.startsWith('data:image/png;base64,')) state.preview = data.preview
+      state.previewWarnings = data.warnings || []
     }
-    ElMessage.error(message || '生成失败')
-    return null
-  } catch (error) {
-    ElMessage.error(error?.message || '执行失败')
-    return null
+    if (exporting && data.output) {
+      state.resultPath = data.output
+      state.resultAssets = data.outputAssets || []
+      state.resultTaskId = data.taskId || ''
+      ElMessage.success('已导出 PNG 图片')
+    }
+  } catch (reason) {
+    if (!disposed && (exporting || version === revision)) error.value = reason?.message || '未能生成图片'
   } finally {
-    state.loading = false
+    activity.value = ''
+    if (refreshPending) requestRefresh()
   }
 }
 
-const runPreview = async () => {
-  const result = await callSealApi('preview')
-  if (!result && !state.preview) {
-    state.preview = ''
-  }
-}
+const runPreview = () => render('preview')
+const runExport = () => render('export')
 
-const runExport = async () => {
-  const result = await callSealApi('export')
-  if (result?.output) {
-    state.resultPath = result.output
+const selectResource = async (key) => {
+  const filter = key === 'texturePath' ? ['图片 (*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.tif;*.tiff)'] : ['字体 (*.ttf;*.ttc;*.otf)']
+  try {
+    const files = await callApiRaw('system_pyCreateFileDialog', filter, '', false)
+    const file = files?.[0]
+    if (file && !disposed) state.form[key] = typeof file === 'string' ? file : file.path
+  } catch (reason) {
+    ElMessage.error(reason?.message || '无法选择文件')
   }
-}
-
-const selectTexture = async () => {
-  if (!ensurePyReady()) return
-  const result = await callApiRaw('system_pyCreateFileDialog', ['图片文件 (*.png;*.jpg;*.jpeg;*.webp)'])
-  if (result?.length) {
-    state.form.texturePath = result[0].path
-  }
-}
-
-const clearTexture = () => {
-  state.form.texturePath = ''
 }
 
 const selectOutputDir = async () => {
-  if (!ensurePyReady()) return
-  const dir = await callApiRaw('system_pySelectDirDialog', state.outputDir || '')
-  if (dir) {
-    state.outputDir = dir
+  try {
+    const dir = await callApiRaw('system_pySelectDirDialog', state.outputDir)
+    if (dir && !disposed) state.outputDir = dir
+  } catch (reason) {
+    ElMessage.error(reason?.message || '无法选择目录')
   }
 }
 
-const openOutput = () => {
-  if (!state.resultPath || !ensurePyReady()) return
-  callApiRaw('system_pyOpenFile', state.resultPath)
+const openOutput = async () => {
+  try {
+    const { ok, message } = await callApi('system_pyOpenFile', state.resultPath)
+    if (!ok && message) ElMessage.error(message)
+  } catch (reason) {
+    ElMessage.error(reason?.message || '无法打开文件')
+  }
 }
 
 const unlockSeal = () => {
@@ -345,245 +384,178 @@ const unlockSeal = () => {
       runPreview()
     }
   } else {
-    state.passwordError = '密码错误，无法访问公章生成'
+    state.passwordError = '密码错误，无法访问印章图形编辑器'
     ElMessage.error('密码错误')
   }
 }
 
 const resetDefaults = () => {
+  state.template = 'round'
+  state.customWidth = false
   Object.assign(state.form, makeDefaultForm())
-  state.preview = ''
-  state.resultPath = ''
-  if (!state.locked) {
-    runPreview()
-  }
+  runPreview()
 }
 </script>
 
 <style scoped>
-/* 使用全局主题样式 */
-
 .tool-scroll {
   height: 100%;
   overflow-y: auto;
-  padding: 24px;
+  padding: 20px;
+}
+
+.lock-panel {
+  max-width: 520px;
+  margin: 40px auto;
 }
 
 .seal-tool {
   display: grid;
-  grid-template-columns: 1.4fr 0.6fr;
-  gap: 20px;
-  max-width: 1200px;
+  grid-template-columns: minmax(0, 1.4fr) minmax(320px, 0.8fr);
+  gap: 18px;
+  max-width: 1260px;
   margin: 0 auto;
+  align-items: start;
 }
 
-/* 表单区域 */
-.form-grid {
-  margin-bottom: 12px;
+.config-panel,
+.preview-panel,
+.last-output {
+  min-width: 0;
 }
 
-.field-row.compact {
+.preview-panel {
+  position: sticky;
+  top: 0;
+}
+
+.preview-heading,
+.actions,
+.field-row,
+.file-row,
+label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
-.field-row .hint {
-  color: var(--ppx-text-muted);
-  font-size: 12px;
+.preview-heading,
+fieldset label {
+  justify-content: space-between;
 }
 
-/* 参数网格 */
-.param-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 16px;
+.preview-heading h4 {
+  margin: 0;
 }
 
-.param-card {
-  padding: 14px;
-  border: 1px solid var(--ppx-glass-border);
-  border-radius: var(--ppx-radius-md);
-  background: var(--ppx-glass-bg);
-  transition: all var(--ppx-transition-fast);
+.field-row :deep(.el-input-number),
+.type-grid :deep(.el-input-number) {
+  width: 112px;
 }
 
-.param-card:hover {
-  border-color: var(--ppx-glass-border-hover);
+.file-row {
+  width: 100%;
 }
 
-.param-card .label {
-  margin: 0 0 8px;
+.file-row :deep(.el-input) {
+  flex: 1 1 160px;
+}
+
+.file-row :deep(.el-button),
+.actions :deep(.el-button) {
+  margin: 0;
+}
+
+.hint,
+.specs,
+.preview-stage,
+.last-output p {
   font-size: 13px;
   color: var(--ppx-text-secondary);
 }
 
-/* 排版网格 */
-.typography-grid {
+.details {
+  margin-bottom: 24px;
+}
+
+.outline-grid,
+.type-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 238px), 1fr));
   gap: 16px;
 }
 
-.typography-grid .title {
-  margin: 0 0 8px;
-  font-weight: 600;
-  color: var(--ppx-text-secondary);
+.outline-grid > div {
+  min-width: 0;
+  padding: 0 8px;
 }
 
-.actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 12px;
-  margin-top: 18px;
+fieldset {
+  border-radius: var(--ppx-radius-md);
+  border: 1px solid var(--ppx-glass-border);
+  padding: 10px;
+  min-width: 0;
 }
 
-/* 预览区域 */
+fieldset label + label {
+  margin-top: 6px;
+}
+
 .preview-stage {
-  min-height: 320px;
-  border-radius: var(--ppx-radius-lg);
-  border: 1px dashed var(--ppx-glass-border);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  margin-bottom: 18px;
-  background-image: linear-gradient(45deg, var(--ppx-glass-bg) 25%, transparent 25%), linear-gradient(-45deg, var(--ppx-glass-bg) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, var(--ppx-glass-bg) 75%), linear-gradient(-45deg, transparent 75%, var(--ppx-glass-bg) 75%);
+  margin-top: 16px;
+  padding: 16px;
+  display: grid;
+  place-items: center;
+  min-height: 200px;
+  aspect-ratio: 1;
+  border-radius: var(--ppx-radius-md);
+  border: 1px solid var(--ppx-glass-border);
+  background-color: #fff;
+  color: #58606f;
+  background-image: conic-gradient(#edf0f5 25%, transparent 0 50%, #edf0f5 0 75%, transparent 0);
   background-size: 20px 20px;
-  background-position:
-    0 0,
-    0 10px,
-    10px -10px,
-    -10px 0px;
 }
 
-.preview-box {
-  max-width: 360px;
-  max-height: 360px;
-}
-
-.preview-box img {
+.preview-stage :deep(.el-image) {
   width: 100%;
-  height: auto;
-  display: block;
+  height: 100%;
+  object-fit: contain;
 }
 
-.meta {
-  margin-top: 12px;
+.preview-panel :deep(.el-alert) {
+  margin-bottom: 8px;
 }
 
-.mt40 {
-  margin-top: 40px;
+.last-output {
+  margin-top: 18px;
+  border-top: 1px solid var(--ppx-glass-border);
 }
 
-/* 响应式布局 */
-@media (max-width: 1440px) {
+.last-output :deep(.el-link) {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  margin-bottom: 10px;
+}
+
+@media (max-width: 1040px) {
   .seal-tool {
-    gap: 16px;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .preview-panel {
+    position: static;
   }
 
   .preview-stage {
-    min-height: 280px;
+    aspect-ratio: auto;
+    height: 300px;
   }
 }
 
-@media (max-width: 1200px) {
-  .seal-tool {
-    grid-template-columns: 1.2fr 0.8fr;
-    gap: 14px;
-  }
-
-  .param-grid {
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-    gap: 12px;
-  }
-
-  .preview-stage {
-    min-height: 240px;
-  }
-
-  .preview-box {
-    max-width: 280px;
-    max-height: 280px;
-  }
-}
-
-@media (max-width: 1024px) {
-  .seal-tool {
-    grid-template-columns: 1fr;
-    gap: 14px;
-  }
-
-  .param-grid {
-    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  }
-
-  .typography-grid {
-    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  }
-
-  .actions {
-    margin-top: 14px;
-    gap: 10px;
-  }
-}
-
-@media (max-width: 768px) {
-  .seal-tool {
-    gap: 12px;
-  }
-
-  .param-grid {
-    grid-template-columns: 1fr;
-    gap: 10px;
-  }
-
-  .typography-grid {
-    grid-template-columns: 1fr;
-    gap: 12px;
-  }
-
-  .preview-stage {
-    min-height: 200px;
-    padding: 12px;
-  }
-
-  .preview-box {
-    max-width: 220px;
-    max-height: 220px;
-  }
-
-  .actions {
-    flex-wrap: wrap;
-    margin-top: 12px;
-    gap: 8px;
-  }
-}
-
-@media (max-width: 480px) {
-  .param-card {
-    padding: 10px;
-  }
-
-  .param-grid {
-    gap: 8px;
-  }
-
-  .typography-grid {
-    gap: 10px;
-  }
-
-  .preview-stage {
-    min-height: 160px;
-    padding: 8px;
-  }
-
-  .preview-box {
-    max-width: 180px;
-    max-height: 180px;
-  }
-
-  .actions {
-    margin-top: 10px;
-    gap: 6px;
+@media (max-height: 780px) {
+  .preview-panel {
+    position: static;
   }
 }
 </style>

@@ -47,12 +47,15 @@ logoPath = os.path.join(rootDir, 'pyapp', 'icon', 'logo.png')
 appArchitecture = subprocess.check_output(['dpkg', '--print-architecture'], text=True, timeout=10).strip()
 if not appArchitecture or not appArchitecture.replace('-', '').isalnum() or appArchitecture in {'all', 'any'}:
     raise ValueError(f'无法确认 Debian 构建架构：{appArchitecture!r}')
+# pywebview 5.4 loads GTK 3 and prefers WebKit2 4.1 (Soup 3) with a
+# WebKit2 4.0 (Soup 2.4) fallback. Each typelib package pulls its own ABI.
 getControl = f"""Package: {appDistName}
 Version: {appVersion}
 Section: base
 Priority: optional
 Architecture: {appArchitecture}
-Depends: python3
+Depends: python3, python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, xdg-utils
+Recommends: libreoffice-writer | libreoffice-writer-nogui, libreoffice-calc | libreoffice-calc-nogui, libreoffice-impress | libreoffice-impress-nogui
 Maintainer: {appDeveloper}
 Description: {appName} - {appBlogs}
 """
@@ -64,7 +67,7 @@ with open(os.path.join(scriptDir, 'control'), 'w+', encoding='utf-8') as f:
 getDesktop = f"""[Desktop Entry]
 Name={appName}
 Comment={appBlogs}
-Exec=/opt/{appDistName}/bin/{appDistName}
+Exec=/opt/{appDistName}/bin/{appDistName} -- %F
 Icon=/usr/share/icons/hicolor/128x128/apps/{appDistName}.png
 Terminal=false
 Type=Application

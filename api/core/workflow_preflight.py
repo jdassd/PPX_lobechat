@@ -1,5 +1,5 @@
 """Bounded inspection of a manual run; never saves state or executes operations."""
-from api.core.workflow_bindings import BINDING, ResolutionLimitError, lookup, resolve
+from api.core.workflow_bindings import BINDING, DeferredBinding, ResolutionLimitError, lookup, resolve, walk_bindings
 from api.operations import validate_operation_args
 
 MAX_ERRORS = 100
@@ -43,17 +43,6 @@ def _bounded(value):
     return None
 
 
-def _walk_bindings(value, path=''):
-    if isinstance(value, dict):
-        for key, item in value.items():
-            escaped = key.replace('~', '~0').replace('/', '~1')
-            yield from _walk_bindings(item, f'{path}/{escaped}')
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            yield from _walk_bindings(item, f'{path}/{index}')
-    elif isinstance(value, str):
-        for match in BINDING.finditer(value):
-            yield path, match.group(1)
 
 
 def _has_step_binding(value):
@@ -89,7 +78,8 @@ def _resolve_known(value, context, budget, depth=0):
         budget.consume(value, depth, shallow=True)
         return [_resolve_known(item, context, budget, depth + 1) for item in value]
     if _has_step_binding(value):
-        resolved = value
+        # Keep just this leaf deferred so sibling literals are still checked.
+        resolved = DeferredBinding(value)
     else:
         try:
             resolved = resolve(value, context, max_string_length=MAX_CHARS - budget.chars)
@@ -142,8 +132,13 @@ def preflight(options, validate_steps):
         try:
             candidate = {**raw, 'id': step_id} if isinstance(raw, dict) else raw
             step = validate_steps([candidate])[0]
-        except (ValueError, TypeError):
-            error(index, step_id, '/steps', 'INVALID_STEP', '请检查步骤操作、参数对象和重试设置；操作必须属于工作流白名单')
+        except (ValueError, TypeError) as exc:
+            # Validation errors may contain user input. Only show fixed guidance.
+            if '不会保存密码' in str(exc) or '含待永久遮盖的原文' in str(exc):
+                error(index, step_id, '/args', 'PRIVATE_ARGUMENT',
+                      '请清空密码、令牌或待遮盖原文，相关操作请在对应工具中手动处理')
+            else:
+                error(index, step_id, '/steps', 'INVALID_STEP', '请检查步骤操作、参数对象和重试设置，操作必须属于工作流白名单')
             continue
         if step['id'] in seen:
             error(index, step['id'], '/id', 'DUPLICATE_STEP_ID', f'步骤 ID 重复：{step["id"]}')
@@ -152,16 +147,25 @@ def preflight(options, validate_steps):
     if errors:
         return result()
 
+    if not any(step.get('enabled', True) for _, step in steps):
+        error(None, '', '/steps', 'NO_ACTIVE_STEPS', '请至少启用一个步骤')
+    disabled = {step['id'] for _, step in steps if step.get('enabled') is False}
     context, prior = {'input': inputs, 'watch': watch}, set()
     budget = _ExpansionBudget()
     for index, step in steps:
         step_id = step['id']
+        if step_id in disabled:
+            reports.append({'id': step_id, 'name': step['name'], 'method': step['method'], 'index': index,
+                            'skipped': True, 'valid': True, 'errorCount': 0, 'deferredCount': 0})
+            continue
         start_errors, start_deferred = total_errors, len(deferred)
-        for path, expression in _walk_bindings(step['args']):
+        for path, expression in walk_bindings(step['args']):
             parts = expression.split('.')
             root = parts[0]
             if root == 'steps':
-                if len(parts) > 1 and parts[1] not in prior:
+                if len(parts) > 1 and parts[1] in disabled:
+                    error(index, step_id, path, 'DISABLED_STEP', f'来源步骤 {parts[1]} 已停用，请启用该步骤或更换引用')
+                elif len(parts) > 1 and parts[1] not in prior:
                     code = 'SELF_OR_FUTURE_STEP' if parts[1] == step_id else 'MISSING_OR_FUTURE_STEP'
                     error(index, step_id, path, code, f'只能引用前序步骤的结果：{expression}')
                 else:

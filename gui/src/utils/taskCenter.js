@@ -1,83 +1,41 @@
 import { computed, ref } from 'vue'
+import { userOutputs } from './resultRouting.mjs'
 import { sanitizeTaskValue as sanitizeValue } from './taskSanitizer.mjs'
 
 const STORAGE_KEY = 'ppx-v25-tasks'
 const LEGACY_STORAGE_KEYS = ['ppx-v24-tasks', 'ppx-v23-tasks', 'ppx-v2-tasks']
 const MAX_TASKS = 200
+const MIGRATION_KEY = 'ppx-task-migration-v1'
+const terminal = new Set(['success', 'partial', 'failed', 'canceled', 'interrupted'])
+const phase = { queued: 1, running: 2, canceling: 3 }
+const keepRecent = (items) => items.filter((task, index) => index < MAX_TASKS || Boolean(phase[task.status]))
 
-// 仅将真正产生结果、改变文件或执行较重分析的调用送入持久任务队列。
-export const TASK_METHODS = {
-  webauto_collect: ['webauto', '', '网页正式采集'],
-  webauto_export: ['webauto', '', '导出采集结果'],
-  format_center_convert: ['conversion', 'universal', '通用格式转换'],
-  format_center_images_to_pdf: ['conversion', 'images-pdf', '图片合成 PDF'],
-  format_center_merge_pdfs: ['conversion', 'merge-pdf', '合并 PDF'],
-  image_format_convert: ['image', 'convert', '图片格式转换'],
-  image_batch_compress: ['image', 'compress', '批量压缩图片'],
-  image_crop: ['image', 'crop', '裁剪图片'],
-  image_add_watermark: ['image', 'watermark', '添加图片水印'],
-  image_rotate_flip: ['image', 'rotate', '旋转与翻转图片'],
-  image_concat: ['image', 'concat', '拼接图片'],
-  image_batch_rename: ['image', 'rename', '图片批量命名'],
-  image_to_pdf: ['image', 'pdf', '图片合成 PDF'],
-  ocr_image: ['image', 'ocr', '图片 OCR'],
-  pdf_convert_to_images: ['pdf', 'image', 'PDF 转图片'],
-  pdf_convert_to_scan: ['pdf', 'scan', '生成扫描版 PDF'],
-  pdf_compress: ['pdf', 'compress', '压缩 PDF'],
-  pdf_merge: ['pdf', 'merge', '合并 PDF'],
-  pdf_split: ['pdf', 'split', '拆分 PDF'],
-  pdf_cut: ['pdf', 'cut', '切割 PDF'],
-  pdf_multi_cut: ['pdf', 'cut', '批量切割 PDF'],
-  pdf_extract_text: ['pdf', 'text', '提取 PDF 文本'],
-  ocr_pdf: ['pdf', 'ocr', '扫描 PDF OCR'],
-  pdf_to_word: ['pdf', 'word', 'PDF 转 Word'],
-  pdf_extract_images: ['pdf', 'images', '提取 PDF 图片'],
-  pdf_page_workbench: ['pdf', 'pages', '整理 PDF 页面'],
-  pdf_secure: ['pdf', 'security', '保护 PDF'],
-  word_split: ['word', 'split', '拆分 Word'],
-  word_cut: ['word', 'cut', '切割 Word'],
-  word_merge: ['word', 'merge', '合并 Word'],
-  word_batch_replace: ['word', 'replace', 'Word 批量替换'],
-  excel_column_profile: ['excel', 'profile', 'Excel 数据质检'],
-  excel_process: ['excel', 'process', '处理 Excel 数据'],
-  excel_split_by_column: ['excel', 'split', '按列拆分 Excel'],
-  excel_merge_tables: ['excel', 'merge', '合并 Excel 表格'],
-  excel_quality_report: ['excel', 'profile', '导出 Excel 质检报告'],
-  excel_compare: ['excel', 'compare', 'Excel 两表核对'],
-  text_format_json: ['text', 'json', '格式化 JSON'],
-  text_case_transform: ['text', 'transform', '转换文本'],
-  text_deduplicate_sort: ['text', 'dedup', '文本去重排序'],
-  text_batch_replace: ['text', 'replace', '批量替换文本'],
-  video_format_convert: ['video', 'convert', '转换视频格式'],
-  video_compress: ['video', 'compress', '压缩视频'],
-  video_cut: ['video', 'cut', '截取视频'],
-  video_extract_audio: ['video', 'audio', '提取视频音频'],
-  video_concat: ['video', 'concat', '合并视频'],
-  file_search: ['file', 'search', '搜索文件'],
-  file_auto_classify: ['file', 'classify', '自动分类文件'],
-  file_batch_copy: ['file', 'copy', '批量复制文件'],
-  file_batch_delete: ['file', 'delete', '批量删除文件'],
-  file_batch_rename: ['file', 'rename', '批量重命名'],
-  file_batch_rename_undo: ['file', 'rename', '撤销批量重命名'],
-  file_deduplicate: ['file', 'dedup', '查找重复文件'],
-  file_deduplicate_report: ['file', 'dedup', '导出重复文件核对报告'],
-  file_compress: ['file', 'archive', '压缩文件'],
-  file_decompress: ['file', 'archive', '解压文件'],
-  file_recycle_restore: ['file', 'recycle', '恢复回收文件'],
-  file_recycle_purge: ['file', 'recycle', '清理回收文件'],
-  seal_generate: ['seal', 'design', '生成印章图片'],
-  ocr_table: ['document', 'table', '表格 OCR'],
-  document_index_build: ['document', 'index', '建立文档索引'],
-  workflow_run: ['workflow', 'history', '运行工作流']
-}
+/* global __PPX_TASK_METHODS__ */
+// 接口完成初始化前也要走同一任务队列。轻量路由表来自后端操作目录。
+export const TASK_METHODS = Object.assign(Object.create(null), typeof __PPX_TASK_METHODS__ === 'undefined' ? {} : __PPX_TASK_METHODS__)
 
 const readTasks = () => {
   try {
+    if (window.pywebview?.api?.task_submit && localStorage.getItem(MIGRATION_KEY) === 'done') return []
     const current = localStorage.getItem(STORAGE_KEY)
     const legacy = LEGACY_STORAGE_KEYS.map((key) => localStorage.getItem(key)).find(Boolean)
     const list = JSON.parse(current || legacy || '[]')
     if (!Array.isArray(list)) return []
-    return list.map((item) => (item.status === 'running' ? { ...item, status: 'interrupted', message: '应用在任务完成前退出' } : item))
+    return list
+      .filter((item) => item && item.id && typeof item.method === 'string')
+      .map((item) => {
+        const safe = sanitizeValue(item, '', 0, item.method === 'format_center_convert')
+        const record = { ...safe.value, id: String(item.id), legacyRecord: true }
+        if (!safe.retryable) record.retryable = false
+        if (record.method === 'ocr_table' && record.args?.[0]?.tables != null) {
+          record.args[0].tables = '[REDACTED]'
+          record.retryable = false
+        }
+        if (record.method.startsWith('ocr_') && (record.args?.[0]?.tables != null || record.args?.[0]?.reviewedPages)) {
+          record.result = { outputAssets: record.result?.outputAssets || record.outputs || [] }
+        }
+        return phase[record.status] ? { ...record, status: 'interrupted', message: '应用在任务完成前退出' } : record
+      })
   } catch {
     return []
   }
@@ -141,7 +99,9 @@ export const beginApiTask = (method, args = [], id = '') => {
   const meta = TASK_METHODS[method]
   if (!meta || args[0]?.dryRun) return null
   const [tool, feature, label] = meta
-  const safe = sanitizeValue(args)
+  const editedTable = method === 'ocr_table' && args[0]?.tables != null
+  const safe = sanitizeValue(editedTable ? [{ ...args[0], tables: '[REDACTED]' }] : args, '', 0, method === 'format_center_convert')
+  if (editedTable) safe.retryable = false
   const task = {
     id: id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     schemaVersion: 2,
@@ -159,7 +119,7 @@ export const beginApiTask = (method, args = [], id = '') => {
     output: '',
     outputs: []
   }
-  tasks.value = [task, ...tasks.value.filter((item) => item.id !== task.id)].slice(0, MAX_TASKS)
+  tasks.value = keepRecent([task, ...tasks.value.filter((item) => item.id !== task.id)])
   persist()
   return task.id
 }
@@ -175,7 +135,7 @@ export const settleApiTask = (id, result, error) => {
   const current = tasks.value.find((item) => item.id === id)
   if (!current) return
   const ok = !error && result?.ok
-  const outputs = ok ? extractOutputs(result?.data) : []
+  const outputs = ok ? userOutputs(extractOutputs(result?.data), current.method) : []
   updateApiTask(id, {
     status: ok ? 'success' : 'failed',
     progress: 100,
@@ -186,13 +146,11 @@ export const settleApiTask = (id, result, error) => {
   })
 }
 
-export const hydrateBackendTasks = (backendTasks = [], paused) => {
-  if (!Array.isArray(backendTasks)) return
-  if (paused !== undefined) queuePaused.value = Boolean(paused)
-  const mapped = backendTasks.map((task) => {
+export const mapBackendTasks = (backendTasks = []) =>
+  backendTasks.map((task) => {
     const meta = TASK_METHODS[task.method] || ['advanced', '', task.method]
     const [tool, feature, label] = meta
-    const outputs = Array.isArray(task.outputs) && task.outputs.length ? task.outputs : extractOutputs(task.result)
+    const outputs = userOutputs(Array.isArray(task.outputs) && task.outputs.length ? task.outputs : extractOutputs(task.result), task.method)
     return {
       ...task,
       tool,
@@ -205,8 +163,23 @@ export const hydrateBackendTasks = (backendTasks = [], paused) => {
       progress: task.progress === null ? null : Number(task.progress || 0)
     }
   })
+const creationTime = (task) => toMilliseconds(task.createdAt) || task.startedAt || 0
+
+export const hydrateBackendTasks = (backendTasks = [], paused) => {
+  if (!Array.isArray(backendTasks)) return []
+  if (paused !== undefined) queuePaused.value = Boolean(paused)
+  const prior = new Map(tasks.value.map((item) => [item.id, item]))
+  const mapped = mapBackendTasks(
+    backendTasks.map((item) => {
+      const existing = prior.get(item.id)
+      if (existing && !existing.legacyRecord && !terminal.has(item.status)) {
+        if (terminal.has(existing.status) || phase[existing.status] > phase[item.status]) return existing
+      }
+      return item.statusOnly ? { ...existing, ...item } : item
+    })
+  )
   const backendIds = new Set(mapped.map((item) => item.id))
-  tasks.value = [...mapped, ...tasks.value.filter((item) => !backendIds.has(item.id))].slice(0, MAX_TASKS)
+  tasks.value = keepRecent([...mapped, ...tasks.value.filter((item) => !backendIds.has(item.id))].sort((left, right) => creationTime(right) - creationTime(left)))
   persist()
   return mapped
 }
@@ -222,24 +195,44 @@ export const removeTasksByIds = (ids = []) => {
   persist()
 }
 
-const terminal = new Set(['success', 'partial', 'failed', 'canceled', 'interrupted'])
 const observers = new Map()
 let syncTimer = null
 let syncing = false
 let syncFailures = 0
 
+// Jobs resubmitted from the task center need status updates even if the
+// initiating tool isn't open. A Set keeps these out of the promise registry.
+const monitored = new Set()
+export function followTasks(ids) {
+  for (const id of ids) if (id) monitored.add(id)
+  if (!syncTimer && !syncing && monitored.size) syncTimer = setTimeout(syncObservedTasks, 0)
+}
+
 async function syncObservedTasks() {
   if (syncing) return
   const api = window.pywebview?.api
-  if (!api || !observers.size) return
+  syncTimer = null
+  if (!observers.size && !monitored.size) return
   syncing = true
   try {
-    const response = api.task_sync ? await api.task_sync({ ids: [...observers.keys()] }) : await api.task_list({ limit: 1000 })
+    if (!api) throw new Error('桌面端暂时不可用')
+    const ids = [...new Set([...observers.keys(), ...monitored])]
+    const response = api.task_sync ? await api.task_sync({ ids, compact: true }) : await api.task_list({ limit: 1000 })
     if (response.code !== 0) throw new Error(response.msg || '任务同步失败')
     syncFailures = 0
     hydrateBackendTasks(response.tasks, response.paused)
+    for (const id of response.missingIds || []) {
+      for (const listener of observers.get(id) || []) listener.reject(new Error('此任务记录已清理，请检查输出目录'))
+      observers.delete(id)
+      monitored.delete(id)
+    }
+    if (response.missingIds?.length) removeTasksByIds(response.missingIds)
     for (const task of response.tasks || []) {
-      if (!terminal.has(task.status)) continue
+      if (!terminal.has(task.status)) {
+        if (api.task_sync) monitored.add(task.id)
+        continue
+      }
+      monitored.delete(task.id)
       for (const listener of observers.get(task.id) || []) listener.resolve(task)
       observers.delete(task.id)
     }
@@ -248,10 +241,11 @@ async function syncObservedTasks() {
     if (syncFailures >= 10) {
       for (const listeners of observers.values()) for (const listener of listeners) listener.reject(new Error(`暂时无法同步任务，请在任务中心检查：${error.message}`))
       observers.clear()
+      monitored.clear()
     }
   } finally {
     syncing = false
-    if (observers.size) syncTimer = setTimeout(syncObservedTasks, 500)
+    if (observers.size || monitored.size) syncTimer = setTimeout(syncObservedTasks, 500)
     else syncTimer = null
   }
 }
@@ -263,27 +257,52 @@ export function observeTask(id) {
   })
 }
 
+const catalogs = new WeakMap()
+const historyLoads = new WeakMap()
+
+async function readCatalog(api) {
+  const response = await api.operations_list()
+  if (response.code !== 0 || !Array.isArray(response.operations)) throw new Error('读取操作目录失败')
+  for (const item of response.operations) TASK_METHODS[item.id] = [item.tool, item.feature, item.label]
+  return response.operations
+}
+
+async function loadInitialHistory(api) {
+  const legacy = readTasks()
+  if (legacy.length && api.task_import_legacy) {
+    try {
+      const migrated = await api.task_import_legacy({ tasks: legacy })
+      if (migrated.code === 0) localStorage.setItem(MIGRATION_KEY, 'done')
+    } catch {
+      // Keep the old browser records available for a future import.
+    }
+  }
+  const history = await api.task_list({ pageSize: 50 })
+  if (history.code !== 0) throw new Error('读取任务记录失败')
+  const mapped = hydrateBackendTasks(history.tasks, history.paused)
+  followTasks(mapped.filter((item) => !terminal.has(item.status)).map((item) => item.id))
+}
+
+// Workflow refreshes share the static operation catalogue. They must not
+// clear the queue or replace in-flight tasks with an earlier history response.
 export async function loadOperationCatalog() {
   const api = window.pywebview?.api
   if (!api?.operations_list) return []
-  try {
-    const response = await api.operations_list()
-    const catalog = response.operations || []
-    for (const item of catalog) TASK_METHODS[item.id] = [item.tool, item.feature, item.label]
-    if (api.task_import_legacy) {
-      const legacy = readTasks()
-      if (legacy.length && localStorage.getItem('ppx-task-migration-v1') !== 'done') {
-        const migrated = await api.task_import_legacy({ tasks: legacy })
-        if (migrated.code === 0) localStorage.setItem('ppx-task-migration-v1', 'done')
-      }
-      const history = await api.task_list({ pageSize: 200 })
-      if (history.code === 0) {
-        tasks.value = []
-        hydrateBackendTasks(history.tasks, history.paused)
-      }
-    }
-    return catalog
-  } catch {
-    return []
+  if (!catalogs.has(api)) {
+    catalogs.set(
+      api,
+      readCatalog(api).catch(() => {
+        catalogs.delete(api)
+        return []
+      })
+    )
   }
+  const catalog = await catalogs.get(api)
+  if (api.task_list && !historyLoads.has(api)) {
+    historyLoads.set(
+      api,
+      loadInitialHistory(api).catch(() => historyLoads.delete(api))
+    )
+  }
+  return catalog
 }

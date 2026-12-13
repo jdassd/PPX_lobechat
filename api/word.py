@@ -7,7 +7,7 @@ Description: Word(.docx) 工具相关 API —— 拆分(多文件)、切割(保�
 
 “按页码”相关能力说明：
   .docx 没有原生的“页”概念（页由排版引擎实时计算）。本模块通过调用本机
-  LibreOffice 将文档转换为 PDF，得到与 Word 基本一致的真实分页，再用 PyMuPDF
+  LibreOffice 将文档转换为 PDF，得到当前环境下的分页，再用 PyMuPDF
   解析每个内容块所落的页码，建立“内容块 → 页码”映射。真正的拆分/切割始终在
   原始文档上以“复制后删除多余元素”的方式完成，尽可能保留原文档格式；跨页内容块在边界不完整时拒绝裁切。
 '''
@@ -16,13 +16,10 @@ import base64
 import copy
 import re
 import shutil
-import subprocess
-import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from shutil import which
-from typing import Dict, Iterable, List, Tuple
+from typing import Dict, List
 
 import fitz  # PyMuPDF
 from docx import Document
@@ -30,11 +27,22 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docxcompose.composer import Composer
 
-from api.core.context import checkpoint, iter_progress, run_process
-from api.core.outputs import atomic_output, write_output
+from api.core.context import TaskCancelled, checkpoint, iter_progress
+from api.core.export_resume import export_parts
+from api.core.office_pdf import render_office_pdf
+from api.core.office_runtime import find_libreoffice
+from api.core.outputs import atomic_output, generated_name, write_output
+from api.core.pdf_access import open_pdf
+from api.core.pdf_render import check_source
+from api.core.word_merge import inspect_queue, verify_queue
+from api.core.word_replacement import compile_rules, replace_document
+from api.core.word_table_ranges import check_table_cut, vertical_joins
+from api.format_center import discover_flyingmouse_runtime
 from api.utils.validators import ensure_output_directory
 
 _MARKER_RE = re.compile(r'PPXMK(\d+)Z')
+_GROUPS = {qn(tag) for tag in ('w:sdt', 'w:customXml', 'w:ins', 'w:del', 'w:moveFrom', 'w:moveTo', 'w:altChunk')}
+_OBJECTS = {qn(tag) for tag in ('w:drawing', 'w:object', 'w:pict', 'w:fldChar', 'w:sym')}
 
 
 class WordTool():
@@ -44,7 +52,7 @@ class WordTool():
         if not file_path:
             raise ValueError('请选择 Word 文件')
         path = Path(file_path)
-        if not path.exists():
+        if not path.is_file():
             raise FileNotFoundError(f'文件不存在：{path}')
         if path.suffix.lower() == '.doc':
             raise ValueError('暂不支持旧版 .doc 格式，请先另存为 .docx')
@@ -59,7 +67,7 @@ class WordTool():
         if directory or filename:
             safe_dir = Path(directory) if directory else source.parent
             safe_dir.mkdir(parents=True, exist_ok=True)
-            filename = filename or f'{source.stem}_{suffix}_{self._timestamp()}.docx'
+            filename = filename or generated_name(source.stem, f'_{suffix}_{self._timestamp()}', '.docx')
             if Path(filename).name != filename:
                 raise ValueError('输出文件名不能包含目录分隔符')
             safe_name = filename if filename.lower().endswith('.docx') else f'{filename}.docx'
@@ -71,51 +79,43 @@ class WordTool():
             dest = Path(output_path)
             dest.parent.mkdir(parents=True, exist_ok=True)
         else:
-            dest = source.parent / f'{source.stem}_{suffix}_{self._timestamp()}.docx'
+            dest = source.parent / generated_name(source.stem, f'_{suffix}_{self._timestamp()}', '.docx')
         return dest
 
     def _parse_page_spec(self, spec: str, total: int) -> List[int]:
         '''解析 "1-3,5,8" 形式的页码表达式，返回去重后的有序页码列表。'''
-        pages: List[int] = []
-        if not spec:
-            return pages
-        for chunk in str(spec).replace('，', ',').split(','):
-            chunk = chunk.strip()
-            if not chunk:
-                continue
-            try:
-                if '-' in chunk:
-                    start_str, end_str = chunk.split('-', 1)
-                    start, end = int(start_str.strip()), int(end_str.strip())
-                    if start > end:
-                        start, end = end, start
-                    for page in range(start, end + 1):
-                        if 1 <= page <= total:
-                            pages.append(page)
-                else:
-                    page = int(chunk)
-                    if 1 <= page <= total:
-                        pages.append(page)
-            except (ValueError, TypeError):
-                continue
-        seen, unique = set(), []
-        for page in pages:
-            if page not in seen:
-                seen.add(page)
-                unique.append(page)
-        return unique
+        pages = set()
+        for chunk in re.split(r'[,，、;；]', spec.strip()):
+            match = re.fullmatch(r'(\d+)(?:\s*[-–—~～至]\s*(\d+))?', chunk.strip())
+            if not match:
+                raise ValueError(f'无法识别页码“{chunk}”，请按 1-3,5,8 填写')
+            start, end = int(match[1]), int(match[2] or match[1])
+            if not (1 <= start <= total and 1 <= end <= total):
+                raise ValueError(f'页码“{chunk}”超出文档范围（1–{total}）')
+            pages.update(range(min(start, end), max(start, end) + 1))
+        return sorted(pages)
 
     # --- 文档结构辅助 -------------------------------------------------
 
     def _content_blocks(self, document: Document) -> List:
-        '''按文档顺序返回正文中的段落(w:p)与表格(w:tbl)元素，忽略结尾的 sectPr。'''
+        """Treat content controls and tables with wrapped rows as indivisible blocks."""
         blocks = []
         for child in document.element.body.iterchildren():
-            if child.tag == qn('w:p'):
+            if child.tag == qn('w:p') or child.tag in _GROUPS:
                 blocks.append(child)
             elif child.tag == qn('w:tbl'):
-                blocks.extend(child.findall(qn('w:tr')))
+                if any(element.tag in _GROUPS for element in child):
+                    blocks.append(child)
+                else:
+                    blocks.extend(child.findall(qn('w:tr')))
         return blocks
+
+    @staticmethod
+    def _repeated_header(block):
+        if block.tag != qn('w:tr'):
+            return False
+        header = block.find('./' + qn('w:trPr') + '/' + qn('w:tblHeader'))
+        return header is not None and header.get(qn('w:val')) not in {'0', 'false', 'off'}
 
     def _has_page_break(self, paragraph_el) -> bool:
         '''段落是否包含手动分页符（run 级 <w:br w:type="page"/>）。'''
@@ -144,14 +144,12 @@ class WordTool():
         if paragraph_el.tag != qn('w:p'):
             return False
         style_id = self._style_id_of(paragraph_el)
-        if not style_id:
-            return False
-        name = (id_to_name.get(style_id) or '').strip().lower()
-        sid = style_id.strip().lower()
-        if name in {f'heading {level}', f'标题 {level}'}:
-            return True
-        if sid == f'heading{level}':
-            return True
+        outline = paragraph_el.find('./' + qn('w:pPr') + '/' + qn('w:outlineLvl'))
+        if outline is not None:
+            return outline.get(qn('w:val')) == str(level - 1)
+        for value in (style_id, id_to_name.get(style_id) or ''):
+            if ''.join(value.lower().split()) in {f'heading{level}', f'标题{level}'}:
+                return True
         return False
 
     def _segments_by_count(self, total: int, per_file: int) -> List[range]:
@@ -179,8 +177,8 @@ class WordTool():
             if section is not None:
                 boundaries.append((index, section))
         final = body.find(qn('w:sectPr'))
-        if final is not None:
-            boundaries.append((len(blocks) - 1, final))
+        if final is not None or not boundaries or boundaries[-1][0] < len(blocks) - 1:
+            boundaries.append((len(blocks) - 1, final if final is not None else OxmlElement('w:sectPr')))
         mapping, start = {}, 0
         for section_index, (end, properties) in enumerate(boundaries):
             properties = copy.deepcopy(properties)
@@ -196,31 +194,44 @@ class WordTool():
             start = end + 1
         return mapping
 
-    def _write_segment(self, source: Path, dest: Path, keep_indices) -> Path:
+    def _write_segment(self, source: Path, dest: Path, keep_indices, *, consume_breaks=False, source_version=None) -> Path:
         '''复制源文件后裁剪正文，仅保留指定下标的内容块，最大限度保留样式/图片/页眉页脚。'''
         checkpoint()
         with atomic_output(dest) as (temporary, final):
             shutil.copyfile(source, temporary)
+            if source_version:
+                check_source(source, source_version)
             doc = Document(str(temporary))
             blocks = self._content_blocks(doc)
             keep = set(keep_indices)
             body = doc.element.body
             section_map = self._section_properties(blocks, body)
+            row_indices = {block: index for index, block in enumerate(blocks) if block.tag == qn('w:tr')}
+            whole_tables = {block for block in blocks if block.tag == qn('w:tbl')}
             for table in body.findall(qn('w:tbl')):
+                if table in whole_tables:
+                    continue
                 rows = table.findall(qn('w:tr'))
-                if any(index in keep and block in rows for index, block in enumerate(blocks)):
-                    for index, block in enumerate(blocks):
-                        if block in rows and block.find('./' + qn('w:trPr') + '/' + qn('w:tblHeader')) is not None:
-                            keep.add(index)
+                if any(row_indices[row] in keep for row in rows):
+                    for row in rows:
+                        if self._repeated_header(row):
+                            keep.add(row_indices[row])
             for index, block in enumerate(blocks):
                 if index not in keep:
                     block.getparent().remove(block)
             for table in list(body.findall(qn('w:tbl'))):
-                if not table.findall(qn('w:tr')):
+                if table not in whole_tables and not table.findall(qn('w:tr')):
                     body.remove(table)
             retained = [(index, block) for index, block in enumerate(blocks) if index in keep]
             for _, block in retained:
                 if block.tag == qn('w:p'):
+                    if consume_breaks:
+                        before = block.find('./' + qn('w:pPr') + '/' + qn('w:pageBreakBefore'))
+                        if before is not None and before.get(qn('w:val')) not in {'0', 'false', 'off'}:
+                            before.getparent().remove(before)
+                        for br in list(block.iter(qn('w:br'))):
+                            if br.get(qn('w:type')) == 'page':
+                                br.getparent().remove(br)
                     section = block.find('./' + qn('w:pPr') + '/' + qn('w:sectPr'))
                     if section is not None:
                         section.getparent().remove(section)
@@ -235,9 +246,10 @@ class WordTool():
                 if is_last:
                     body.append(copy.deepcopy(properties))
                 else:
-                    if block.tag == qn('w:tr'):
+                    if block.tag != qn('w:p'):
                         paragraph = OxmlElement('w:p')
-                        block.getparent().addnext(paragraph)
+                        previous = block.getparent() if block.tag == qn('w:tr') else block
+                        previous.addnext(paragraph)
                     else:
                         paragraph = block
                     p_pr = paragraph.find(qn('w:pPr'))
@@ -246,27 +258,17 @@ class WordTool():
                         paragraph.insert(0, p_pr)
                     p_pr.append(copy.deepcopy(properties))
             doc.save(str(temporary))
+            if source_version:
+                check_source(source, source_version)
         return final
 
     # --- 真实分页(LibreOffice + PyMuPDF) ------------------------------
 
     def _locate_soffice(self) -> str:
         '''定位本机 LibreOffice 可执行文件。'''
-        candidates: List[str] = []
-        if sys.platform == 'darwin':
-            candidates.append('/Applications/LibreOffice.app/Contents/MacOS/soffice')
-        elif sys.platform.startswith('win'):
-            candidates += [
-                r'C:\Program Files\LibreOffice\program\soffice.exe',
-                r'C:\Program Files (x86)\LibreOffice\program\soffice.exe',
-            ]
-        for name in ('soffice', 'libreoffice'):
-            found = which(name)
-            if found:
-                candidates.append(found)
-        for candidate in candidates:
-            if candidate and Path(candidate).exists():
-                return candidate
+        command = find_libreoffice(discover_flyingmouse_runtime())
+        if command:
+            return command
         raise RuntimeError('未检测到 LibreOffice，按页码功能需要先安装 LibreOffice')
 
     def _insert_marker(self, block, index: int, at_end=False) -> None:
@@ -279,7 +281,7 @@ class WordTool():
             return
         if block.tag == qn('w:p'):
             target_p = block
-        elif block.tag in (qn('w:tbl'), qn('w:tr')):
+        elif block.tag == qn('w:tbl') or block.tag in _GROUPS:
             paragraphs = block.findall('.//' + qn('w:p'))
             target_p = (paragraphs[-1] if at_end else paragraphs[0]) if paragraphs else None
             if target_p is None:
@@ -308,40 +310,21 @@ class WordTool():
             target_p.insert(0, run)
 
     def _convert_to_pdf(self, soffice: str, src_docx: Path, out_dir: Path) -> Path:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        profile = out_dir / 'lo_profile'
-        cmd = [
-            soffice, '--headless', '--norestore', '--invisible', '--nologo',
-            f'-env:UserInstallation={profile.as_uri()}',
-            '--convert-to', 'pdf', '--outdir', str(out_dir), str(src_docx)
-        ]
-        try:
-            run_process(cmd, check=True, capture_output=True, text=False, timeout=180)
-        except subprocess.TimeoutExpired:
-            raise RuntimeError('LibreOffice 转换超时')
-        except subprocess.CalledProcessError as exc:
-            detail = (exc.stderr or b'').decode('utf-8', 'ignore').strip()
-            raise RuntimeError(f'LibreOffice 转换失败：{detail or exc.returncode}')
-        pdf = out_dir / f'{src_docx.stem}.pdf'
-        if not pdf.exists():
-            raise RuntimeError('LibreOffice 未生成 PDF')
-        return pdf
+        return render_office_pdf(soffice, src_docx, out_dir)
 
-    def _paginate(self, source):
-        spans, total = self._page_spans(source)
-        return [start for start, _ in spans], total
-
-    def _page_spans(self, source):
+    def _page_spans(self, source, *, table_checks=None):
         soffice = self._locate_soffice()
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             marked = tmp / 'marked.docx'
             doc = Document(str(source))
             blocks = self._content_blocks(doc)
+            if table_checks is not None:
+                table_checks.update(vertical_joins(blocks, self._repeated_header))
             control_only = {index for index, block in enumerate(blocks)
                             if block.tag == qn('w:p') and (self._has_page_break(block) or self._has_section_break(block))
                             and not any(node.text for node in block.iter(qn('w:t')))
-                            and not list(block.iter(qn('w:drawing')))}
+                            and not any(node.tag in _OBJECTS for node in block.iter())}
             for index, block in enumerate(blocks):
                 self._insert_marker(block, index * 2)
                 self._insert_marker(block, index * 2 + 1, at_end=True)
@@ -349,20 +332,21 @@ class WordTool():
             pdf = self._convert_to_pdf(soffice, marked, tmp)
             original_pdf = self._convert_to_pdf(soffice, source, tmp / 'original')
             token_page = {}
-            with fitz.open(str(pdf)) as pdoc, fitz.open(str(original_pdf)) as original:
+            with open_pdf(str(pdf)) as pdoc, open_pdf(str(original_pdf)) as original:
                 total_pages = pdoc.page_count
                 if total_pages != original.page_count:
                     raise ValueError('定位标记影响分页，请改用结构拆分或 PDF 页面工具')
                 for pno in range(total_pages):
                     checkpoint()
                     text = pdoc[pno].get_text('text')
+                    original_text = original[pno].get_text('text')
                     normalized = re.sub(r'\s+', '', _MARKER_RE.sub('', text))
-                    if normalized != re.sub(r'\s+', '', original[pno].get_text('text')):
+                    if _MARKER_RE.search(original_text) or normalized != re.sub(r'\s+', '', original_text):
                         raise ValueError(f'第 {pno + 1} 页无法可靠定位，请改用结构拆分或 PDF 页面工具')
                     for match in _MARKER_RE.finditer(text):
                         token = int(match.group(1))
                         block = blocks[token // 2]
-                        repeated_header = block.tag == qn('w:tr') and block.find('./' + qn('w:trPr') + '/' + qn('w:tblHeader')) is not None
+                        repeated_header = self._repeated_header(block)
                         if token % 2 and not repeated_header:
                             token_page[token] = max(token_page.get(token, 1), pno + 1)
                         else:
@@ -383,7 +367,7 @@ class WordTool():
             occupied = set(range(start, end + 1))
             if occupied.intersection(selected):
                 if not occupied.issubset(selected):
-                    raise ValueError(f'第 {index + 1} 个段落或表格行跨越 {start}–{end} 页；请包含完整内容块，或用 PDF 页面工具精确裁切')
+                    raise ValueError(f'第 {index + 1} 个内容块跨越 {start}–{end} 页，请包含完整内容块，或用 PDF 页面工具精确裁切')
                 keep.append(index)
         return keep
 
@@ -391,10 +375,11 @@ class WordTool():
         try:
             opts = options or {}
             source = self._ensure_word_file(opts.get('filePath', ''))
+            version = check_source(source, opts.get('sourceSignature'))
             doc = Document(str(source))
             blocks = self._content_blocks(doc)
             offset, limit = max(0, int(opts.get('offset') or 0)), min(50, max(1, int(opts.get('limit') or 20)))
-            outline = [{'index': index, 'kind': 'tableRow' if block.tag == qn('w:tr') else 'paragraph',
+            outline = [{'index': index, 'kind': 'tableRow' if block.tag == qn('w:tr') else 'paragraph' if block.tag == qn('w:p') else 'group',
                         'text': ''.join(node.text or '' for node in block.iter(qn('w:t')))[:500], 'style': self._style_id_of(block),
                         'sectionBreak': self._has_section_break(block)}
                        for index, block in enumerate(blocks[offset:offset + limit], offset)]
@@ -403,12 +388,15 @@ class WordTool():
             if opts.get('renderPages'):
                 with tempfile.TemporaryDirectory() as temp:
                     pdf = self._convert_to_pdf(self._locate_soffice(), source, Path(temp))
-                    with fitz.open(pdf) as document:
+                    with open_pdf(pdf) as document:
                         result['pageCount'] = document.page_count
                         page_start = max(0, int(opts.get('pageOffset') or 0))
                         for index in range(page_start, min(page_start + 6, document.page_count)):
-                            pixmap = document[index].get_pixmap(matrix=fitz.Matrix(0.8, 0.8), alpha=False)
+                            page = document[index]
+                            scale = min(0.8, 1400 / max(1, page.rect.width, page.rect.height))
+                            pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
                             result['pages'].append({'page': index + 1, 'preview': 'data:image/png;base64,' + base64.b64encode(pixmap.tobytes('png')).decode()})
+            result['sourceSignature'] = check_source(source, version)
             return result
         except Exception as exc:
             return {'code': -1, 'msg': f'预览失败：{exc}'}
@@ -420,154 +408,230 @@ class WordTool():
         try:
             opts = options if isinstance(options, dict) else {}
             source = self._ensure_word_file(opts.get('filePath', ''))
-            _, total_pages = self._paginate(source)
-            return {'code': 0, 'msg': f'共 {total_pages} 页', 'pages': total_pages}
+            version = check_source(source, opts.get('sourceSignature'))
+            with tempfile.TemporaryDirectory() as temp:
+                pdf = self._convert_to_pdf(self._locate_soffice(), source, Path(temp))
+                with open_pdf(pdf) as document:
+                    total_pages = document.page_count
+            return {'code': 0, 'msg': f'共 {total_pages} 页', 'pages': total_pages,
+                    'sourceSignature': check_source(source, version)}
         except Exception as exc:
             return {'code': -1, 'msg': f'页数计算失败：{exc}'}
 
-    def word_split(self, options: Dict = None):
-        '''Word 文档拆分为多个 .docx（保留格式）
+    def _manual_segments(self, blocks):
+        """Split at paragraph edges. A break in the middle of content cannot be removed safely."""
+        segments, current = [], []
+        for index, block in enumerate(blocks):
+            if block.tag != qn('w:p'):
+                current.append(index)
+                continue
+            events = []
+            for element in block.iter():
+                if element.tag == qn('w:br') and element.get(qn('w:type')) == 'page':
+                    events.append('break')
+                elif (element.tag == qn('w:t') and (element.text or '').strip()) or element.tag in _OBJECTS:
+                    events.append('content')
+            before = block.find('./' + qn('w:pPr') + '/' + qn('w:pageBreakBefore'))
+            starts_page = before is not None and before.get(qn('w:val')) not in {'0', 'false', 'off'}
+            ends_section = self._has_section_break(block)
+            if 'break' in events and 'content' in events:
+                first = events.index('content')
+                last = len(events) - 1 - events[::-1].index('content')
+                if 'break' in events[first:last]:
+                    raise ValueError(f'第 {index + 1} 个内容块的分页符前后都有文字或对象，请先将分页符放在段落之间')
+            if current and (starts_page or events[:1] == ['break']):
+                segments.append(current)
+                current = []
+            if 'content' in events or not ('break' in events or ends_section):
+                current.append(index)
+            if current and (ends_section or events[-1:] == ['break']):
+                segments.append(current)
+                current = []
+        if current:
+            segments.append(current)
+        if len(segments) < 2:
+            raise ValueError('未检测到可以拆分的分页符或分节符')
+        return segments
 
-        支持的模式（mode）：
-          - pages      : 按真实页码，每 N 页一个文件（依赖 LibreOffice）
-          - paragraphs : 每 N 个内容块（段落/表格）一个文件
-          - pagebreak  : 在手动分页符 / 分节符处拆分
-          - heading    : 在指定级别的标题处拆分
-        '''
+    def _split_plan(self, source, opts):
+        mode = str(opts.get('mode') or 'pages').lower()
+        document = Document(str(source))
+        blocks = self._content_blocks(document)
+        total = len(blocks)
+        if not total:
+            raise ValueError('文档没有可拆分的内容')
+        total_pages, page_ranges, boundaries, spans = None, [], [], None
+        if mode == 'pages':
+            per_file = max(1, int(opts.get('pagesPerFile') or 1))
+            spans, total_pages = self._page_spans(source)
+            batches = {}
+            for index, (start, end) in enumerate(spans):
+                if start == 0 and end == 0:
+                    continue
+                batch = (start - 1) // per_file
+                if batch != (end - 1) // per_file:
+                    raise ValueError(f'第 {index + 1} 个内容块跨越 {start}–{end} 页，请调整每份页数或使用 PDF 页面工具')
+                batches.setdefault(batch, []).append(index)
+            segments = [batches[batch] for batch in sorted(batches)]
+            page_ranges = [f'{batch * per_file + 1}–{min((batch + 1) * per_file, total_pages)}' for batch in sorted(batches)]
+            if not segments:
+                raise ValueError('未能按页码拆分')
+        elif mode == 'paragraphs':
+            segments = self._segments_by_count(total, int(opts.get('paragraphsPerFile') or 10))
+        elif mode == 'pagebreak':
+            segments = self._manual_segments(blocks)
+        elif mode == 'heading':
+            level = int(opts.get('headingLevel') or 1)
+            if not 1 <= level <= 9:
+                raise ValueError('标题级别应在 1–9 之间')
+            styles = {style.style_id: style.name for style in document.styles}
+            boundaries = [index for index, block in enumerate(blocks) if self._is_heading(block, styles, level)]
+            segments = self._segments_by_boundaries(total, boundaries)
+            if len(segments) < 2:
+                raise ValueError(f'缺少可拆分的 {level} 级标题，请检查标题样式或大纲级别')
+        else:
+            raise ValueError('未知的拆分模式')
+        if len(segments) > 500:
+            raise ValueError('拆分份数超过 500，请调整参数')
+
+        base = str(opts.get('outputName') or source.stem).strip()
+        if base.lower().endswith('.docx'):
+            base = base[:-5]
+        if not base or base in {'.', '..'} or any(symbol in base for symbol in '/\\:'):
+            raise ValueError('请输入有效的文件名前缀，不能包含路径')
+        parts = []
+        joins = vertical_joins(blocks, self._repeated_header)
+        for part, indices in enumerate(segments, 1):
+            warning = check_table_cut(joins, indices, spans, part)
+            first = blocks[indices[0]]
+            title = ''.join(node.text or '' for node in first.iter(qn('w:t'))).strip()
+            marker = f'_part{part:03}'
+            name = f'{base}{marker}.docx' if opts.get('outputName') else generated_name(base, marker, '.docx')
+            if mode == 'heading' and opts.get('useHeadingName'):
+                chapter = title if indices[0] in boundaries else '前言'
+                safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', chapter)[:55].strip(' .')
+                name = f'{part:03}_{safe or "未命名章节"}.docx'
+            parts.append({
+                'name': name, 'firstText': title[:120], 'blockCount': len(indices),
+                'tableWarning': warning,
+                'range': f'第 {page_ranges[part - 1]} 页' if page_ranges else f'内容块 {indices[0] + 1}–{indices[-1] + 1}',
+            })
+        return segments, parts, total_pages
+
+    @staticmethod
+    def _split_warning(parts):
+        notices = [part['tableWarning'] for part in parts if part.get('tableWarning')]
+        if len(notices) <= 2:
+            return ' '.join(notices)
+        return f'{notices[0]} 共 {len(notices)} 份涉及可能的纵向合并，请在拆分预览中查看。'
+
+    def word_split_preview(self, options=None):
         try:
             opts = options if isinstance(options, dict) else {}
             source = self._ensure_word_file(opts.get('filePath', ''))
-            mode = str(opts.get('mode') or 'pages').lower()
-            per_file = int(opts.get('paragraphsPerFile') or 10)
-            pages_per_file = max(1, int(opts.get('pagesPerFile') or 1))
-            heading_level = int(opts.get('headingLevel') or 1)
+            version = check_source(source, opts.get('sourceSignature'))
+            _, parts, pages = self._split_plan(source, opts)
+            return {'code': 0, 'dryRun': True, 'parts': parts, 'totalPages': pages,
+                    'tableWarning': self._split_warning(parts),
+                    'sourceSignature': check_source(source, version),
+                    'msg': f'预计生成 {len(parts)} 个文件，实际文件名会避让同名文件'}
+        except TaskCancelled:
+            raise
+        except Exception as exc:
+            return {'code': -1, 'msg': f'预览拆分失败：{exc}'}
 
+    def word_split(self, options: Dict = None):
+        """Export the same page or structural segments shown in the preview."""
+        try:
+            opts = options if isinstance(options, dict) else {}
+            source = self._ensure_word_file(opts.get('filePath', ''))
+            version = check_source(source, opts.get('sourceSignature'))
+            segments, parts, total_pages = self._split_plan(source, opts)
+            check_source(source, version)
             out_dir = ensure_output_directory(source, opts.get('outputDir', ''), 'split')
+            consume = str(opts.get('mode')).lower() == 'pagebreak'
 
-            doc = Document(str(source))
-            blocks = self._content_blocks(doc)
-            total = len(blocks)
-            if total == 0:
-                raise ValueError('文档没有可拆分的内容')
+            def write_part(index):
+                dest = out_dir / parts[index]['name']
+                return self._write_segment(source, dest, segments[index], consume_breaks=consume,
+                                           source_version=version)
 
-            extra_msg = ''
-            if mode == 'pages':
-                spans, total_pages = self._page_spans(source)
-                segments = []
-                start_page = 1
-                while start_page <= total_pages:
-                    end_page = min(start_page + pages_per_file - 1, total_pages)
-                    idxs = self._indices_for_pages(spans, set(range(start_page, end_page + 1)))
-                    if idxs:
-                        segments.append(idxs)
-                    start_page = end_page + 1
-                if not segments:
-                    raise ValueError('未能按页码拆分')
-                extra_msg = f'（共 {total_pages} 页）'
-            elif mode == 'paragraphs':
-                segments = self._segments_by_count(total, per_file)
-            elif mode == 'pagebreak':
-                boundaries: List[int] = []
-                for index, block in enumerate(blocks):
-                    if block.tag != qn('w:p'):
-                        continue
-                    if self._has_page_break(block) and index != 0:
-                        boundaries.append(index)
-                    if self._has_section_break(block) and index + 1 < total:
-                        boundaries.append(index + 1)
-                segments = self._segments_by_boundaries(total, boundaries)
-                if len(segments) <= 1:
-                    raise ValueError('未检测到分页符/分节符，无法按分页拆分')
-            elif mode == 'heading':
-                try:
-                    id_to_name = {s.style_id: s.name for s in doc.styles}
-                except Exception:
-                    id_to_name = {}
-                boundaries = [
-                    index for index, block in enumerate(blocks)
-                    if self._is_heading(block, id_to_name, heading_level)
-                ]
-                segments = self._segments_by_boundaries(total, boundaries)
-                if len(segments) <= 1:
-                    raise ValueError(f'未检测到 {heading_level} 级标题，无法按标题拆分')
-            else:
-                raise ValueError('未知的拆分模式')
-
-            if len(segments) > 500:
-                raise ValueError('拆分份数过多（>500），请调整参数')
-
-            base_name = opts.get('outputName') or source.stem
-            if base_name.lower().endswith('.docx'):
-                base_name = base_name[:-5]
-
-            exported: List[str] = []
-            for part, segment in enumerate(iter_progress(segments, '正在拆分 Word'), start=1):
-                dest = out_dir / f'{base_name}_part{part:03}.docx'
-                dest = self._write_segment(source, dest, segment)
-                exported.append(str(dest))
-
-            return {
-                'code': 0,
-                'msg': f'拆分完成，共 {len(exported)} 个文件{extra_msg}',
-                'files': exported,
-                'outputDir': str(out_dir)
-            }
+            groups = ((part['name'], segment, part['range']) for part, segment in zip(parts, segments, strict=True))
+            result = export_parts('word_split', source, version, opts, out_dir, groups, write_part)
+            return {**result, 'totalPages': total_pages, 'tableWarning': self._split_warning(parts)}
+        except TaskCancelled:
+            raise
         except Exception as exc:
             return {'code': -1, 'msg': f'拆分失败：{exc}'}
 
-    def word_cut(self, options: Dict = None):
-        '''Word 按真实页码切割：仅保留指定页码范围的内容，剔除其余，输出单个文件（保留格式）。
+    def _cut_plan(self, source, opts):
+        mode = str(opts.get('mode') or 'range').lower()
+        joins = {}
+        spans, total_pages = self._page_spans(source, table_checks=joins)
+        if mode == 'range':
+            start = int(opts.get('startPage') if opts.get('startPage') is not None else 1)
+            end = int(opts.get('endPage') if opts.get('endPage') is not None else start)
+            if not 1 <= start <= end <= total_pages:
+                raise ValueError(f'请按从小到大的顺序填写页码，范围为 1–{total_pages}')
+            target_pages = set(range(start, end + 1))
+        elif mode == 'custom':
+            target_pages = set(self._parse_page_spec(str(opts.get('pageSpec') or ''), total_pages))
+        else:
+            raise ValueError('未知的切割方式')
+        keep = self._indices_for_pages(spans, target_pages)
+        if not keep:
+            raise ValueError('指定页码范围内没有内容')
+        return keep, mode, len(target_pages), total_pages, check_table_cut(joins, keep, spans)
 
-        模式（mode）：
-          - range  : 保留 startPage~endPage
-          - custom : 保留 pageSpec 表达式（如 "1-3,5,8"）所列页码
-        '''
+    def word_cut_preview(self, options=None):
         try:
             opts = options if isinstance(options, dict) else {}
             source = self._ensure_word_file(opts.get('filePath', ''))
-            mode = str(opts.get('mode') or 'range').lower()
+            version = check_source(source, opts.get('sourceSignature'))
+            keep, _, count, total, warning = self._cut_plan(source, opts)
+            return {'code': 0, 'dryRun': True, 'totalPages': total, 'selectedPages': count, 'blockCount': len(keep),
+                    'tableWarning': warning,
+                    'sourceSignature': check_source(source, version),
+                    'msg': f'原文档共 {total} 页，选中 {count} 页、{len(keep)} 个内容块。表格会保留标记为重复的表头。'}
+        except TaskCancelled:
+            raise
+        except Exception as exc:
+            return {'code': -1, 'msg': f'检查范围失败：{exc}'}
 
-            spans, total_pages = self._page_spans(source)
-
-            if mode == 'range':
-                start = max(1, int(opts.get('startPage') or 1))
-                end = min(total_pages, int(opts.get('endPage') or start))
-                if start > end:
-                    raise ValueError('开始页不能大于结束页')
-                target_pages = set(range(start, end + 1))
-                suffix = 'range'
-            else:
-                pages = self._parse_page_spec(str(opts.get('pageSpec') or ''), total_pages)
-                if not pages:
-                    raise ValueError('请设置有效的页码')
-                target_pages = set(pages)
-                suffix = 'custom'
-
-            keep = self._indices_for_pages(spans, target_pages)
-            if not keep:
-                raise ValueError('指定页码范围内没有内容')
-
-            output_path = opts.get('outputPath') or self._compose_output_path(
-                opts.get('outputDir', ''), opts.get('outputName', ''), source, suffix
+    def word_cut(self, options: Dict = None):
+        """Keep full blocks selected by their rendered pages in their original order."""
+        try:
+            opts = options if isinstance(options, dict) else {}
+            source = self._ensure_word_file(opts.get('filePath', ''))
+            version = check_source(source, opts.get('sourceSignature'))
+            keep, mode, count, total, warning = self._cut_plan(source, opts)
+            check_source(source, version)
+            path = opts.get('outputPath') or self._compose_output_path(
+                opts.get('outputDir', ''), opts.get('outputName', ''), source, mode
             )
-            dest = self._resolve_output_path(source, output_path, suffix)
-            dest = self._write_segment(source, dest, keep)
-
-            return {
-                'code': 0,
-                'msg': f'已保留 {len(target_pages)} 页内容（原文档共 {total_pages} 页）',
-                'output': str(dest),
-                'totalPages': total_pages
-            }
+            dest = self._write_segment(source, self._resolve_output_path(source, path, mode), keep, source_version=version)
+            return {'code': 0, 'msg': f'已保留 {count} 页内容（原文档共 {total} 页）',
+                    'output': str(dest), 'totalPages': total, 'selectedPages': count, 'tableWarning': warning}
+        except TaskCancelled:
+            raise
         except Exception as exc:
             return {'code': -1, 'msg': f'切割失败：{exc}'}
 
+    def word_merge_inspect(self, options: Dict = None):
+        """检查合并队列的节和版式，不启动排版软件或生成文件。"""
+        try:
+            return inspect_queue(options.get('files') if isinstance(options, dict) else None, self._ensure_word_file)
+        except TaskCancelled:
+            raise
+        except Exception as exc:
+            return {'code': -1, 'msg': f'版式检查失败：{exc}'}
+
     def word_merge(self, options: Dict = None):
-        '''多个 Word(.docx) 按指定顺序合并为一个文档（保留各文档格式）。'''
+        '''按队列顺序合并 Word，以首份文档为模板。'''
         try:
             opts = options if isinstance(options, dict) else {}
             files = opts.get('files', [])
-            if not isinstance(files, Iterable):
+            if not isinstance(files, (list, tuple)):
                 raise ValueError('参数格式错误')
             page_break = bool(opts.get('pageBreak', True))
 
@@ -578,6 +642,9 @@ class WordTool():
 
             if len(paths) < 2:
                 raise ValueError('请至少选择 2 个 Word 文件')
+
+            if 'mergeSignatures' in opts:
+                verify_queue(paths, opts['mergeSignatures'])
 
             output_path = opts.get('outputPath') or self._compose_output_path(
                 opts.get('outputDir', ''), opts.get('outputName', ''), paths[0], 'merged'
@@ -590,152 +657,94 @@ class WordTool():
                 if page_break:
                     master.add_page_break()
                 composer.append(Document(str(extra)))
-            dest = write_output(dest, lambda target: composer.save(str(target)))
+
+            def save(target):
+                checkpoint()
+                composer.save(str(target))
+                if 'mergeSignatures' in opts:
+                    verify_queue(paths, opts['mergeSignatures'])
+
+            dest = write_output(dest, save)
 
             return {
                 'code': 0,
                 'msg': f'合并成功，共 {len(paths)} 个文件',
                 'output': str(dest)
             }
+        except TaskCancelled:
+            raise
         except Exception as exc:
             return {'code': -1, 'msg': f'合并失败：{exc}'}
 
-    def _replace_in_paragraph(self, paragraph, rules_compiled: List[Tuple[re.Pattern, str]]) -> int:
-        replaced_count = 0
-        runs = paragraph.runs
-        if not runs:
-            return 0
-        for pattern, replacement in rules_compiled:
-            for run in runs:
-                text = run.text or ''
-                if text and pattern.search(text):
-                    new_text, count = pattern.subn(lambda _: replacement, text)
-                    if count:
-                        run.text = new_text
-                        replaced_count += count
-            full_text = ''.join(run.text or '' for run in runs)
-            if full_text and pattern.search(full_text):
-                new_full, count = pattern.subn(lambda _: replacement, full_text)
-                if count:
-                    runs[0].text = new_full
-                    for extra_run in runs[1:]:
-                        extra_run.text = ''
-                    replaced_count += count
-        return replaced_count
+    @staticmethod
+    def _replacement_inputs(options):
+        raw = options.get('files') or []
+        if not isinstance(raw, (list, tuple)) or not raw:
+            raise ValueError('请至少选择 1 个 Word(.docx) 文件')
+        return [item.get('path', '') if isinstance(item, dict) else str(item or '') for item in raw]
 
-    def _iter_table_paragraphs(self, tables, seen_cells=None):
-        if seen_cells is None:
-            seen_cells = set()
-        for table in tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    if cell._tc in seen_cells:
-                        continue
-                    seen_cells.add(cell._tc)
-                    yield from cell.paragraphs
-                    if cell.tables:
-                        yield from self._iter_table_paragraphs(cell.tables, seen_cells)
-
-    def word_batch_replace(self, options: Dict = None):
-        '''多份 Word(.docx) 批量查找与替换（保留段落与字符样式，生成新副本）'''
+    def word_batch_replace_preview(self, options=None):
+        """Read each document in memory and keep excerpts out of the task history."""
         try:
             opts = options if isinstance(options, dict) else {}
-            raw_files = opts.get('files') or []
-            if not isinstance(raw_files, Iterable) or isinstance(raw_files, (str, bytes)):
-                raise ValueError('参数格式错误：files 必须为列表')
-            paths: List[Path] = []
-            for item in raw_files:
-                path = item.get('path', '') if isinstance(item, dict) else str(item)
-                if path:
-                    paths.append(self._ensure_word_file(path))
-            if not paths:
-                raise ValueError('请至少选择 1 个 Word(.docx) 文件')
-
-            raw_rules = opts.get('rules') or []
-            if not raw_rules and opts.get('searchText'):
-                raw_rules = [{'search': str(opts.get('searchText')), 'replace': str(opts.get('replaceText') or '')}]
-            if not isinstance(raw_rules, list):
-                raise ValueError('替换规则格式错误')
-
-            match_case = bool(opts.get('matchCase', True))
-            include_tables = bool(opts.get('includeTables', True))
-            include_headers = bool(opts.get('includeHeadersFooters', True))
-            flags = 0 if match_case else re.IGNORECASE
-
-            compiled_rules: List[Tuple[re.Pattern, str]] = []
-            for rule in raw_rules:
-                if not isinstance(rule, dict):
-                    continue
-                search_text = str(rule.get('search') or '')
-                if not search_text:
-                    continue
-                replace_text = str(rule.get('replace') if rule.get('replace') is not None else '')
-                compiled_rules.append((re.compile(re.escape(search_text), flags), replace_text))
-            if not compiled_rules:
-                raise ValueError('请至少填写一条有效的查找内容')
-
-            out_dir = ensure_output_directory(paths[0], opts.get('outputDir', ''), 'replaced')
-            exported: List[str] = []
-            items_report: List[Dict] = []
-            total_replaced = 0
-            reserved = set()
-
-            for src in iter_progress(paths, '正在批量替换 Word 文本'):
+            files = self._replacement_inputs(opts)
+            rules = compile_rules(opts)
+            items, samples = [], []
+            totals = [0] * len(rules)
+            for path in files:
                 checkpoint()
-                dest = out_dir / f'{src.stem}_replaced.docx'
-                dup_idx = 2
-                while dest.exists() or dest in reserved:
-                    dest = out_dir / f'{src.stem}_replaced_{dup_idx}.docx'
-                    dup_idx += 1
-                reserved.add(dest)
-
-                file_replaced = 0
-                with atomic_output(dest) as (temporary, final):
-                    shutil.copyfile(src, temporary)
-                    doc = Document(str(temporary))
-                    seen_paragraphs = set()
-
-                    for p in doc.paragraphs:
-                        seen_paragraphs.add(p._p)
-                        file_replaced += self._replace_in_paragraph(p, compiled_rules)
-
-                    if include_tables:
-                        for p in self._iter_table_paragraphs(doc.tables):
-                            if p._p not in seen_paragraphs:
-                                seen_paragraphs.add(p._p)
-                                file_replaced += self._replace_in_paragraph(p, compiled_rules)
-
-                    if include_headers:
-                        for section in doc.sections:
-                            for container in (section.header, section.footer, section.first_page_header, section.first_page_footer, section.even_page_header, section.even_page_footer):
-                                if container is None:
-                                    continue
-                                for p in container.paragraphs:
-                                    if p._p not in seen_paragraphs:
-                                        seen_paragraphs.add(p._p)
-                                        file_replaced += self._replace_in_paragraph(p, compiled_rules)
-                                if include_tables and container.tables:
-                                    for p in self._iter_table_paragraphs(container.tables):
-                                        if p._p not in seen_paragraphs:
-                                            seen_paragraphs.add(p._p)
-                                            file_replaced += self._replace_in_paragraph(p, compiled_rules)
-
-                    doc.save(str(temporary))
-                exported.append(str(final))
-                total_replaced += file_replaced
-                items_report.append({
-                    'source': str(src),
-                    'output': str(final),
-                    'replaced': file_replaced,
-                })
-
+                try:
+                    source = self._ensure_word_file(path)
+                    version = check_source(source, None)
+                    result = replace_document(Document(str(source)), rules, opts, sample_limit=min(5, 100 - len(samples)))
+                    check_source(source, version)
+                    for index, hits in enumerate(result['ruleCounts']):
+                        totals[index] += hits
+                    samples.extend({'source': path, **sample} for sample in result['samples'])
+                    items.append({'source': path, 'replaced': result['replaced'], 'sourceSignature': version})
+                except TaskCancelled:
+                    raise
+                except Exception as exc:
+                    items.append({'source': path, 'error': str(exc)})
+            errors = sum('error' in item for item in items)
+            matched = sum(item.get('replaced', 0) > 0 for item in items)
             return {
-                'code': 0,
-                'msg': f'已处理 {len(exported)} 个文档，共替换 {total_replaced} 处',
-                'files': exported,
-                'items': items_report,
-                'totalReplaced': total_replaced,
-                'outputDir': str(out_dir),
+                'code': 0, 'dryRun': True, 'items': items, 'samples': samples, 'ruleCounts': totals,
+                'totalReplaced': sum(totals), 'matchedFiles': matched, 'errorCount': errors,
+                'msg': f'{matched} 份文档命中 {sum(totals)} 处，{errors} 份读取失败',
             }
+        except TaskCancelled:
+            raise
+        except Exception as exc:
+            return {'code': -1, 'msg': f'替换预览失败：{exc}'}
+
+    def word_batch_replace(self, options: Dict = None):
+        """Apply rules to new copies. The task runner handles per-file failure and retry."""
+        try:
+            opts = options if isinstance(options, dict) else {}
+            paths = [self._ensure_word_file(path) for path in self._replacement_inputs(opts)]
+            rules = compile_rules(opts)
+            out_dir = ensure_output_directory(paths[0], opts.get('outputDir', ''), 'replaced')
+            items = []
+            for index, source in enumerate(iter_progress(paths, '正在批量替换 Word 文本')):
+                item = opts['files'][index]
+                version = check_source(source, item.get('sourceSignature') if isinstance(item, dict) else None)
+                destination = out_dir / generated_name(source.stem, '_replaced', '.docx')
+                with atomic_output(destination) as (temporary, final):
+                    shutil.copyfile(source, temporary)
+                    document = Document(str(temporary))
+                    result = replace_document(document, rules, opts)
+                    if result['replaced']:
+                        document.save(str(temporary))
+                    check_source(source, version)
+                items.append({'source': str(source), 'output': str(final), 'replaced': result['replaced']})
+            total = sum(item['replaced'] for item in items)
+            return {
+                'code': 0, 'msg': f'已处理 {len(items)} 个文档，共替换 {total} 处',
+                'files': [item['output'] for item in items], 'items': items,
+                'totalReplaced': total, 'outputDir': str(out_dir),
+            }
+        except TaskCancelled:
+            raise
         except Exception as exc:
             return {'code': -1, 'msg': f'批量替换失败：{exc}'}

@@ -1,104 +1,80 @@
+<script setup>
+import { computed } from 'vue'
+import { useDraft } from '@/utils/workspace'
+import { usePdfOperation } from './usePdfOperation'
+import PdfSource from './PdfSource.vue'
+import PdfDestination from './PdfDestination.vue'
+import PdfPlan from './PdfPlan.vue'
+import PdfResults from './PdfResults.vue'
+
+const emit = defineEmits(['switch-tab'])
+const form = useDraft('pdf/parts/SplitPanel/form', {
+  file: null,
+  outputDir: '',
+  outputName: '',
+  splitMode: 'pages',
+  splitPoints: '',
+  maxMegabytes: 10,
+  pagesPerFile: 1,
+  password: ''
+})
+const title = computed(() => ({ pages: '按固定页数拆分', size: '按文件大小拆分', bookmarks: '按一级书签拆分', points: '按分割点拆分' })[form.splitMode])
+const { shared, checking, error, plan, result, inspect, run } = usePdfOperation(() => ({
+  method: 'pdf_split',
+  inputAssets: [form.file],
+  options: {
+    filePath: form.file?.path,
+    password: form.password,
+    splitMode: form.splitMode,
+    maxMegabytes: form.splitMode === 'size' ? form.maxMegabytes : undefined,
+    pagesPerFile: form.splitMode === 'pages' ? form.pagesPerFile : undefined,
+    splitPoints: form.splitMode === 'points' ? form.splitPoints : '',
+    outputDir: form.outputDir,
+    outputName: form.outputName
+  }
+}))
+</script>
+
 <template>
   <section class="panel">
     <header class="panel-header-flex">
       <div>
-        <h4>按固定页数拆分</h4>
-        <p>每 N 页拆成一个文件，按章节批量导出</p>
+        <h4>{{ title }}</h4>
+        <p>按原顺序拆分整份文档，所有页面都会保留。同名文件自动避让。</p>
       </div>
-      <el-button link type="primary" @click="emit('switch-tab', 'cut')">按页码区间摘取 →</el-button>
+      <el-button link type="primary" @click="emit('switch-tab', 'cut', form.file)">{{ form.file ? '用此文件提取页面' : '按页码摘取' }} →</el-button>
     </header>
     <el-form :model="form" label-width="110px">
-      <el-form-item label="源 PDF">
-        <div class="field-row">
-          <el-button @click="selectPdf">选择 PDF</el-button>
-          <span v-if="form.file" class="file-chip">{{ form.file.filename }}</span>
-          <el-tag v-else type="info" effect="plain">尚未选择</el-tag>
-        </div>
+      <PdfSource :form="form" route="pdf/split" />
+      <el-form-item label="拆分方式">
+        <el-radio-group v-model="form.splitMode">
+          <el-radio-button label="pages">固定页数</el-radio-button>
+          <el-radio-button label="size">文件大小</el-radio-button>
+          <el-radio-button label="bookmarks">一级书签</el-radio-button>
+          <el-radio-button label="points">分割点</el-radio-button>
+        </el-radio-group>
       </el-form-item>
-      <el-form-item label="打开密码">
-        <el-input v-model="form.password" type="password" show-password autocomplete="new-password" placeholder="加密 PDF 可填写；仅本次运行使用" />
+      <el-form-item v-if="form.splitMode === 'pages'" label="每个文件页数">
+        <el-input-number v-model="form.pagesPerFile" :min="1" :precision="0" />
       </el-form-item>
-      <el-form-item label="每个文件页数">
-        <el-input-number v-model="form.pagesPerFile" :min="1" :max="50" />
+      <el-form-item v-else-if="form.splitMode === 'size'" label="每份上限">
+        <el-input-number v-model="form.maxMegabytes" :precision="1" :min="0.1" :step="1" />
+        <span> MB</span>
+        <span class="pdf-note">1 MB 按 1,000,000 字节计算。需逐份核算体积，单页超过上限时会停止。</span>
       </el-form-item>
-      <el-form-item label="输出目录">
-        <div class="field-row">
-          <el-input v-model="form.outputDir" placeholder="留空则与源文件同级" readonly />
-          <el-button @click="selectDir">选择目录</el-button>
-        </div>
+      <el-form-item v-else-if="form.splitMode === 'points'" label="在这些页之后">
+        <el-input v-model="form.splitPoints" placeholder="例如 3,9 将拆为 1–3 页、4–9 页、10 页至末页" />
       </el-form-item>
+      <el-form-item v-else label="书签规则">
+        <span class="pdf-note">每个一级书签所在页另起一份，同页书签合并。首个书签前的页面单独保存。</span>
+      </el-form-item>
+      <PdfDestination :form="form" name-label="文件名前缀" name-hint="例如：合同 → 合同_part001.pdf" directory-hint="留空在原位置新建拆分目录" />
       <el-form-item>
-        <el-button type="primary" :loading="shared.loading" @click="runSplit"> 开始拆分 </el-button>
+        <el-button :loading="checking" :disabled="!form.file || shared.loading" @click="inspect">预览拆分</el-button>
+        <el-button type="primary" :loading="shared.loading" :disabled="!form.file || checking" @click="run">开始拆分</el-button>
       </el-form-item>
     </el-form>
-    <div v-if="form.result.length" class="result-block">
-      <p class="result-title">拆分结果</p>
-      <el-scrollbar max-height="160px">
-        <div class="result-list">
-          <el-tag v-for="file in form.result" :key="file" type="info" effect="plain" @click="openPath(file)">
-            {{ file }}
-          </el-tag>
-        </div>
-      </el-scrollbar>
-    </div>
+    <PdfPlan :plan="plan" :error="error" />
+    <PdfResults :result="result" />
   </section>
 </template>
-
-<script setup>
-import { useDraft } from '../../../utils/workspace'
-import { inject } from 'vue'
-import { ElMessage } from 'element-plus'
-
-const emit = defineEmits(['switch-tab'])
-const { callApi, openPath, pickPdf, pickDir } = inject('pdfApi')
-const shared = inject('pdfShared')
-
-const form = useDraft('pdf/parts/SplitPanel/form', {
-  file: null,
-  outputDir: '',
-  pagesPerFile: 1,
-  password: '',
-  result: []
-})
-
-const selectPdf = async () => {
-  const result = await pickPdf()
-  if (!result.length) return
-  form.file = result[0]
-  form.password = ''
-  form.result = []
-}
-
-const selectDir = async () => {
-  const dir = await pickDir(form.outputDir || '')
-  if (dir) {
-    form.outputDir = dir
-  }
-}
-
-const runSplit = async () => {
-  if (!form.file) {
-    ElMessage.warning('请选择 PDF 文件')
-    return
-  }
-  form.result = []
-  const res = await callApi('pdf_split', {
-    filePath: form.file.path,
-    password: form.password,
-    outputDir: form.outputDir,
-    pagesPerFile: form.pagesPerFile
-  })
-  if (res) {
-    form.result = res.files || []
-  }
-}
-</script>
-
-<style scoped>
-.panel-header-flex {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
-}
-</style>

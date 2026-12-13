@@ -12,6 +12,10 @@ import ElementPlus from 'unplugin-element-plus/vite'
 
 const guiDir = fileURLToPath(new URL('.', import.meta.url))
 const portFilePath = path.resolve(guiDir, '../.ppx-dev-port')
+// Bundle only routing metadata. The Python bridge supplies the full operation
+// contracts, including installed preview methods and optional components.
+const operations = JSON.parse(fs.readFileSync(path.resolve(guiDir, '../api/operation_catalog.json'), 'utf8'))
+const taskMethods = Object.fromEntries(operations.map(({ id, tool, feature, label }) => [id, [tool, feature, label]]))
 
 const devPortReporter = () => ({
   name: 'ppx-dev-port-reporter',
@@ -59,6 +63,9 @@ const devPortReporter = () => ({
 
 // https://vitejs.dev/config/
 export default defineConfig(({ command }) => ({
+  define: {
+    __PPX_TASK_METHODS__: JSON.stringify(taskMethods)
+  },
   plugins: [
     vue(),
     // 自动导入 Element Plus 的命令式 API（ElMessage / ElMessageBox / ElLoading / ElNotification 等）

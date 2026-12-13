@@ -79,6 +79,9 @@ from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, co
 
 cryptoHiddenImports = ['Crypto.Cipher.AES', 'Crypto.Cipher.ARC4', 'Crypto.Util.Padding']
 
+# Merging a document can create missing parts from docxcompose's XML templates.
+wordDatas = collect_data_files('docxcompose', subdir='templates')
+
 try:
     ocrDatas = collect_data_files('rapidocr')
     ocrBinaries = collect_dynamic_libs('onnxruntime')
@@ -109,7 +112,7 @@ version = '{version}'
 a = Analysis(['../../main.py'],
             pathex=[],
             binaries=[{addDll}] + ocrBinaries,
-            datas=[{addModules}] + ocrDatas,
+            datas=[{addModules}] + ocrDatas + wordDatas,
             hiddenimports=[{hiddenImports}] + ocrHiddenImports + cryptoHiddenImports,
             hookspath=[],
             hooksconfig={{}},

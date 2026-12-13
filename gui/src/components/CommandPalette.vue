@@ -1,9 +1,10 @@
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue'
-import { ArrowRight, Clock, Grid, HomeFilled, Search, StarFilled } from '@element-plus/icons-vue'
+import { ArrowRight, Clock, Grid, HomeFilled, Search, Star, StarFilled } from '@element-plus/icons-vue'
 
 import { useToolRegistry } from '@/composables/useToolRegistry'
-import { favoriteIds } from '@/utils/favorites'
+import { favoriteIds, toggleFavorite } from '@/utils/favorites'
+import { commandsForTools, findCommands } from '@/utils/commandSearch'
 import { recentActions } from '@/utils/recent'
 
 const props = defineProps({ modelValue: Boolean })
@@ -13,50 +14,48 @@ const { enabledTools } = useToolRegistry()
 const q = ref('')
 const idx = ref(0)
 const inputRef = ref(null)
-const favoriteSet = computed(() => new Set(favoriteIds.value))
-const recentRank = computed(() => new Map(recentActions.value.map((item, index) => [`${item.tool}:${item.feature || ''}`, index])))
+const pinRef = ref(null)
+const listRef = ref(null)
+let previousFocus
+const pages = [
+  { key: 'page-home', name: '首页', desc: '返回工作台', target: 'home', icon: HomeFilled, hue: '#2b6fff', keywords: ['收藏', '常用'] },
+  { key: 'page-tasks', name: '任务中心', desc: '查看处理记录与输出', target: 'tasks', icon: Clock, hue: '#5d6b7a', keywords: ['历史', '结果', '重试', '队列', '失败'] },
+  { key: 'page-modules', name: '模块管理', desc: '开启可选工具与检查依赖', target: 'modules', icon: Grid, hue: '#7c5cff', keywords: ['功能', '依赖', '设置', '工具与能力'] }
+]
+const commands = computed(() => [...pages, ...commandsForTools(enabledTools.value)])
+const filtered = computed(() => findCommands(commands.value, q.value, favoriteIds.value, recentActions.value))
+const activeItem = computed(() => filtered.value[idx.value])
+const reveal = () => nextTick(() => listRef.value?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' }))
+const close = () => emit('update:modelValue', false)
+const choose = (item) => {
+  if (!item) return
+  emit('select', item.target)
+  close()
+}
 
-const items = computed(() => {
-  const pages = [
-    { key: 'page-home', name: '首页', desc: '返回工作台', target: 'home', icon: HomeFilled, hue: '#2b6fff', keywords: [] },
-    { key: 'page-tasks', name: '任务中心', desc: '查看处理记录与输出', target: 'tasks', icon: Clock, hue: '#5d6b7a', keywords: ['历史', '结果'] },
-    { key: 'page-modules', name: '模块管理', desc: '开启可选工具与检查依赖', target: 'modules', icon: Grid, hue: '#7c5cff', keywords: ['功能', '依赖', '设置'] }
-  ]
-  const tools = enabledTools.value.flatMap((tool) => [
-    {
-      key: `tool-${tool.id}`,
-      name: tool.name,
-      desc: tool.desc,
-      target: { tool: tool.id },
-      icon: tool.icon,
-      hue: tool.hue,
-      keywords: tool.points || [],
-      favoriteId: tool.id
-    },
-    ...(tool.features || []).map((feature) => ({
-      key: `${tool.id}-${feature.id}`,
-      name: feature.label,
-      desc: tool.name,
-      target: { tool: tool.id, feature: feature.id },
-      icon: tool.icon,
-      hue: tool.hue,
-      keywords: feature.keywords || [],
-      favoriteId: `${tool.id}:${feature.id}`
-    }))
-  ])
-  return [...pages, ...tools].map((item) => ({ ...item, favorite: item.favoriteId ? favoriteSet.value.has(item.favoriteId) || favoriteSet.value.has(item.target?.tool) : false, recent: item.favoriteId ? recentRank.value.get(item.favoriteId) : undefined })).sort((left, right) => Number(right.favorite) - Number(left.favorite) || (left.recent ?? 99) - (right.recent ?? 99))
-})
-
-const filtered = computed(() => {
-  const keyword = q.value.trim().toLowerCase()
-  if (!keyword) return items.value.slice(0, 18)
-  return items.value.filter((item) => `${item.name} ${item.desc} ${(item.keywords || []).join(' ')}`.toLowerCase().includes(keyword)).slice(0, 30)
-})
+const togglePin = () => {
+  const item = activeItem.value
+  if (!item?.target?.tool) return
+  toggleFavorite(item.key)
+  idx.value = Math.max(
+    0,
+    filtered.value.findIndex((candidate) => candidate.key === item.key)
+  )
+  inputRef.value?.focus()
+  reveal()
+}
 
 watch(
   () => props.modelValue,
   (value) => {
-    if (!value) return
+    if (!value) {
+      const target = previousFocus
+      nextTick(() => {
+        if (target?.isConnected) target.focus({ preventScroll: true })
+      })
+      return
+    }
+    previousFocus = document.activeElement
     q.value = ''
     idx.value = 0
     nextTick(() => inputRef.value?.focus())
@@ -64,24 +63,41 @@ watch(
 )
 watch(q, () => {
   idx.value = 0
+  if (listRef.value) listRef.value.scrollTop = 0
 })
+watch(filtered, (items) => {
+  idx.value = Math.max(0, Math.min(idx.value, items.length - 1))
+})
+watch(
+  () => Boolean(activeItem.value?.target?.tool),
+  (canPin) => {
+    // Page commands remove the pin button. Restore focus before Vue removes it.
+    if (props.modelValue && !canPin && pinRef.value && document.activeElement === pinRef.value) inputRef.value?.focus({ preventScroll: true })
+  }
+)
 
-const close = () => emit('update:modelValue', false)
-const choose = (item) => {
-  emit('select', item.target)
-  close()
-}
 const onKey = (event) => {
-  if (event.key === 'ArrowDown') {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === 'Escape') {
     event.preventDefault()
-    idx.value = Math.min(idx.value + 1, filtered.value.length - 1)
-  } else if (event.key === 'ArrowUp') {
+    close()
+  } else if (event.key === 'Tab') {
     event.preventDefault()
-    idx.value = Math.max(idx.value - 1, 0)
-  } else if (event.key === 'Enter') {
+    const target = event.target === inputRef.value && pinRef.value ? pinRef.value : inputRef.value
+    target?.focus()
+  } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'd') {
     event.preventDefault()
-    if (filtered.value[idx.value]) choose(filtered.value[idx.value])
-  } else if (event.key === 'Escape') close()
+    togglePin()
+  } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    const count = filtered.value.length
+    if (!count) return
+    idx.value = (idx.value + (event.key === 'ArrowDown' ? 1 : -1) + count) % count
+    reveal()
+  } else if (event.key === 'Enter' && event.target === inputRef.value) {
+    event.preventDefault()
+    choose(activeItem.value)
+  }
 }
 </script>
 
@@ -89,15 +105,15 @@ const onKey = (event) => {
   <teleport to="body">
     <transition name="cp">
       <div v-if="modelValue" class="cp-scrim" @click="close">
-        <div class="cp-box" role="dialog" aria-modal="true" aria-label="搜索功能" @click.stop>
+        <div class="cp-box" role="dialog" aria-modal="true" aria-label="搜索功能" @click.stop @keydown="onKey">
           <div class="cp-head">
             <el-icon :size="19" color="var(--ppx-text-muted)"><Search /></el-icon>
-            <input ref="inputRef" v-model="q" class="cp-input" aria-label="搜索工具和功能" placeholder="搜索工具或具体动作，例如「OCR」「合并 PDF」" @keydown="onKey" />
+            <input ref="inputRef" v-model="q" class="cp-input" role="combobox" aria-label="搜索工具和功能" aria-autocomplete="list" aria-expanded="true" aria-controls="command-results" :aria-activedescendant="activeItem ? 'cmd-' + idx : undefined" placeholder="搜索工具或动作，如「PDF 合并」「两表核对」" />
             <kbd>ESC</kbd>
           </div>
-          <div class="cp-list" role="listbox" aria-label="搜索结果">
-            <div v-if="!filtered.length" class="cp-empty">没有匹配项</div>
-            <button v-for="(item, index) in filtered" :key="item.key" class="cp-item" :class="{ on: index === idx }" role="option" :aria-selected="index === idx" @mouseenter="idx = index" @click="choose(item)">
+          <div id="command-results" ref="listRef" class="cp-list" role="listbox" aria-label="搜索结果">
+            <div v-if="!filtered.length" class="cp-empty">没有匹配项，试试文件类型或操作名称</div>
+            <button v-for="(item, index) in filtered" :id="'cmd-' + index" :key="item.key" tabindex="-1" type="button" class="cp-item" :class="{ on: index === idx }" role="option" :aria-selected="index === idx" @mousemove="idx = index" @click="choose(item)">
               <span class="cp-ico" :style="{ background: item.hue + '1f', color: item.hue }">
                 <el-icon :size="18"><component :is="item.icon" /></el-icon>
               </span>
@@ -110,7 +126,11 @@ const onKey = (event) => {
             </button>
           </div>
           <div class="cp-foot">
+            <span aria-live="polite">{{ filtered.length ? idx + 1 : 0 }} / {{ filtered.length }}</span>
             <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span><span><kbd>↵</kbd> 打开</span>
+            <button v-if="activeItem?.target?.tool" ref="pinRef" class="pin-command" type="button" :aria-pressed="activeItem.favorite" :aria-label="(activeItem.favorite ? '取消收藏' : '收藏') + activeItem.name" title="Ctrl / ⌘ + D" @click="togglePin">
+              <el-icon><StarFilled v-if="activeItem.favorite" /><Star v-else /></el-icon>{{ activeItem.favorite ? '取消收藏' : '收藏到首页' }}
+            </button>
           </div>
         </div>
       </div>
@@ -130,7 +150,7 @@ const onKey = (event) => {
   align-items: flex-start;
   padding-top: 12vh;
 }
-[data-theme='dark'] .cp-scrim {
+:global([data-theme='dark']) .cp-scrim {
   background: rgba(0, 0, 0, 0.55);
 }
 .cp-box {
@@ -150,6 +170,7 @@ const onKey = (event) => {
 }
 .cp-input {
   flex: 1;
+  min-width: 0;
   border: none;
   background: none;
   outline: none;
@@ -157,7 +178,7 @@ const onKey = (event) => {
   color: var(--ppx-text-primary);
 }
 .cp-list {
-  max-height: 420px;
+  max-height: min(420px, 72vh - 112px);
   overflow-y: auto;
   padding: 8px;
 }
@@ -214,9 +235,26 @@ const onKey = (event) => {
 .cp-favorite {
   color: var(--el-color-warning);
 }
+.pin-command {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font: inherit;
+  color: var(--accent);
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+.pin-command:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .cp-foot {
   display: flex;
-  gap: 16px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
   padding: 10px 18px;
   border-top: 1px solid var(--ppx-glass-border);
   font-size: 11.5px;
