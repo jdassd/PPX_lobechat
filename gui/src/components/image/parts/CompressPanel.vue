@@ -117,9 +117,13 @@ const run = () => process('run', () => callTaskApi('image_batch_compress', optio
   margin-top: 18px;
 }
 .compress-panel .field-row {
+  flex: 1 1 100%;
   flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
+}
+.compress-panel .field-row > .el-input-number {
+  flex: 0 0 150px;
 }
 .compress-panel .field-row :deep(.el-button) {
   margin-left: 0;

@@ -13,6 +13,8 @@ from openpyxl import Workbook
 from PIL import Image
 from playwright.sync_api import expect
 
+from api.core.video_runtime import find_video_program
+
 
 def verify_result_handoff(api, page, root, chosen, picker_calls, report_dir):
     sources = root / 'handoff-fixtures'
@@ -46,7 +48,7 @@ def verify_result_handoff(api, page, root, chosen, picker_calls, report_dir):
     video = sources / 'relay.mp4'
     capabilities = api.capabilities_get()['capabilities']
     if capabilities.get('ffmpeg', {}).get('available'):
-        subprocess.run([shutil.which('ffmpeg'), '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
+        subprocess.run([find_video_program('ffmpeg', shutil.which), '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
                         'color=c=blue:s=64x64:d=1', '-c:v', 'mpeg4', '-y', str(video)], check=True,
                        capture_output=True, timeout=30,
                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -71,6 +73,9 @@ def verify_result_handoff(api, page, root, chosen, picker_calls, report_dir):
         card.get_by_role('button', name='检查结果 / 继续处理', exact=False).click()
         dialog = page.get_by_role('dialog', name='处理结果', exact=True)
         expect(dialog).to_be_visible()
+        # Legacy records have no recorded version. Re-select the available
+        # files explicitly after the result manifest has been checked.
+        dialog.get_by_role('button', name='全选可用文件', exact=True).click()
         if paths is not None:
             dialog.get_by_role('button', name='清空选择', exact=True).click()
             expect(dialog.get_by_role('button', name='交给下一工具', exact=True)).to_be_disabled()
@@ -99,7 +104,7 @@ def verify_result_handoff(api, page, root, chosen, picker_calls, report_dir):
     expect(dialog.get_by_role('checkbox', name='source-directory', exact=True)).to_be_disabled()
     expect(dialog.get_by_role('checkbox', name='missing.pdf', exact=True)).to_be_disabled()
     choose_route(dialog, '压缩图片').click()
-    expect(dialog.get_by_text('本次跳过', exact=False)).to_be_visible()
+    expect(dialog.locator('.skip-note')).to_contain_text(f'有 {len(all_paths) - len(files["png"])} 个结果会跳过')
     expect(page.locator('.el-select-dropdown:visible')).to_have_count(0)
     expect(page.locator('.el-message:visible')).to_have_count(0)
     page.screenshot(path=str(report_dir / 'handoff-results-light.png'), full_page=True)
@@ -116,30 +121,32 @@ def verify_result_handoff(api, page, root, chosen, picker_calls, report_dir):
     page.evaluate("document.documentElement.dataset.theme = 'light'; document.documentElement.classList.remove('dark')")
     dialog.get_by_role('button', name='取消', exact=True).click()
 
+    native_png = capabilities.get('flyingmouse', {}).get('nativeImages', {}).get('png')
     routes = [
         ('image/compress', '压缩图片', files['png'], None, 'managed'),
         ('image/watermark', '添加图片水印', files['png'], None, 'managed'),
         ('image/rotate', '旋转图片', files['png'], None, 'managed'),
         ('pdf/merge', '合并 PDF', files['pdf'], None, 'managed'),
         ('word/merge', '合并 Word', files['docx'], None, 'managed'),
-        ('conversion/images-pdf', '图片合成 PDF', files['png'], 'flyingmouse', '添加图片'),
-        ('conversion/merge-pdf', '转换引擎合并 PDF', files['pdf'], 'flyingmouse', '添加 PDF'),
-        ('conversion/universal', '转换格式', files['png'], 'flyingmouse', '添加文件'),
-        ('pdf/compress', '压缩 PDF', files['pdf'][:1], None, '选择 PDF'),
-        ('pdf/ocr', 'PDF OCR', files['pdf'][:1], 'ocr', 'ocr'),
+        ('conversion/images-pdf', '图片合成 PDF', files['png'], None, 'managed'),
+        ('conversion/universal', '转换格式', files['png'], None if native_png else 'flyingmouse', '添加文件'),
+        ('pdf/compress', '压缩 PDF', files['pdf'][:1], None, '使用上一步结果'),
+        ('pdf/ocr', 'PDF OCR', files['pdf'][:1], 'ocr', '接收上一步的文件'),
         ('excel/merge', '合并 Excel', files['xlsx'], None, '选择文件'),
         ('excel/profile', 'Excel 数据质检', files['xlsx'][:1], None, '选择 / 接收 Excel'),
         ('excel/process', '清洗 Excel', files['xlsx'][:1], None, '选择 / 接收主 Excel'),
         ('excel/split', '拆分 Excel', files['xlsx'][:1], None, '选择 / 接收 Excel'),
-        ('document/index', '建立文档索引', [note], None, '添加文件'),
-        ('file/archive', '打包归档', [unknown, note], None, '添加文件'),
-        ('video/compress', '压缩视频', [video], 'ffmpeg', '选择'),
-        ('video/cut', '截取视频', [video], 'ffmpeg', '选择'),
+        ('document/index', '建立文档索引', [note], None, '接收上一步的文件'),
+        ('file/archive', '打包归档', [unknown, note], None, '接收文件'),
+        ('video/compress', '压缩视频', [video], 'ffmpeg', 'video'),
+        ('video/cut', '截取视频', [video], 'ffmpeg', 'video'),
     ]
     verified, unavailable = [], []
     for route_id, label, paths, dependency, primary in routes:
         dialog = open_results(paths)
         option = choose_route(dialog, label)
+        if route_id == 'pdf/merge':
+            expect(page.get_by_role('option').filter(has_text='转换引擎合并 PDF')).to_have_count(0)
         if dependency and capabilities.get(dependency, {}).get('available') is False:
             expect(option).to_be_disabled()
             page.keyboard.press('Escape')
@@ -149,7 +156,7 @@ def verify_result_handoff(api, page, root, chosen, picker_calls, report_dir):
         option.click()
         dialog.get_by_role('button', name='交给下一工具', exact=True).click()
         notice = page.locator('.incoming-notice')
-        expect(notice).to_contain_text(f'待接收：{len(paths)} 个结果 → {label}')
+        expect(notice).to_contain_text(f'待接收 {len(paths)} 个文件 → {label}')
         if route_id == 'image/watermark':
             # Returning to the same route after a manual tab change must work.
             page.get_by_role('navigation', name='子功能', exact=True).get_by_role('button', name='批量压缩', exact=True).click()
@@ -157,14 +164,14 @@ def verify_result_handoff(api, page, root, chosen, picker_calls, report_dir):
             page.locator('.panel:visible').get_by_text('图片', exact=True).click()
             chosen[:] = [files['png'][0]]
             before = len(picker_calls)
-            page.locator('.el-form-item:visible').filter(has_text='水印图片').get_by_role('button', name='选择', exact=True).click()
+            page.locator('.el-form-item:visible').filter(has_text='水印图片').get_by_role('button', name='选择水印图', exact=True).click()
             assert len(picker_calls) == before + 1, 'Auxiliary picker was hijacked'
             expect(notice).to_be_visible()
         before = len(picker_calls)
         if primary == 'managed':
             page.get_by_role('button', name=f'使用上一步结果：{len(paths)} 个文件', exact=True).click()
-        elif primary == 'ocr':
-            page.locator('.ocr-panel:visible .source-card').click()
+        elif primary == 'video':
+            page.locator('.active-tool-view').get_by_role('button', name=re.compile('^(选择|更换)视频$')).click()
         else:
             page.locator('.active-tool-view button:visible').filter(has_text=re.compile('^' + re.escape(primary) + '$')).first.click()
         expect(notice).to_be_hidden()
@@ -175,11 +182,33 @@ def verify_result_handoff(api, page, root, chosen, picker_calls, report_dir):
             assert path.name in content or any(path.name in value for value in values), f'{route_id} lost {path.name}'
         verified.append(route_id)
 
+    # The chooser now lists one PDF merge destination. The other engine is
+    # still accessible in Conversion Center and can hand its queue to it.
+    page.get_by_role('navigation', name='工具', exact=True).get_by_role('button', name='转换中心', exact=True).click()
+    page.get_by_role('navigation', name='子功能', exact=True).get_by_role('button', name='整份 PDF 合并', exact=True).click()
+    view = page.locator('.active-tool-view')
+    chosen[:] = files['pdf']
+    view.get_by_role('button', name='添加 PDF', exact=True).click()
+    expect(view.locator('.queue-row:visible strong')).to_have_text([path.name for path in files['pdf']])
+    if capabilities.get('flyingmouse', {}).get('available') is False:
+        expect(view.get_by_role('button', name='合并 PDF', exact=True)).to_be_disabled()
+        unavailable.append('conversion/merge-pdf')
+    else:
+        expect(view.get_by_role('button', name='合并 PDF', exact=True)).to_be_enabled()
+        verified.append('conversion/merge-pdf')
+    before = len(picker_calls)
+    view.get_by_role('button', name='带入队列并指定页码或密码').click()
+    expect(notice).to_contain_text('待接收 2 个文件 → 合并 PDF')
+    view.get_by_role('button', name='使用上一步结果：2 个文件', exact=True).click()
+    expect(notice).to_be_hidden()
+    expect(view.locator('.queue-row:visible strong')).to_have_text([path.name for path in files['pdf']])
+    assert len(picker_calls) == before, 'PDF handoff opened the native picker'
+
     # Receiving the same archive results a second time must not duplicate its queue.
     dialog = open_results([unknown, note])
     choose_route(dialog, '打包归档').click()
     dialog.get_by_role('button', name='交给下一工具', exact=True).click()
-    page.locator('.active-tool-view button:visible').filter(has_text=re.compile('^添加文件$')).first.click()
+    view.get_by_role('button', name='接收文件', exact=True).click()
     archive_rows = page.locator('.active-tool-view .el-table:visible .el-table__body tr')
     expect(archive_rows).to_have_count(2)
     page.screenshot(path=str(report_dir / 'handoff-received.png'), full_page=True)
